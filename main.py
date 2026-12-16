@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional
 import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 APP_NAME = "SK Creation - AI Gateway"
 DEVELOPER = "Satyam Kalaskar"
@@ -285,3 +285,72 @@ def status():
 
 @app.get("/models/{provider_id}")
 def get_models(provider_id: str):
+    check_kill_switch()
+    providers = {p["id"]: p for p in get_providers()}
+    p = providers.get(provider_id)
+    if not p:
+        raise HTTPException(status_code=404, detail="Unknown provider")
+    if p["requires_key"] and not p["api_key"]:
+        return {"provider": p["id"], "models": [p["default_model"]] if p["default_model"] else [], "note": "Server API key not set"}
+    try:
+        models = fetch_provider_models(p)
+        if p["default_model"] and p["default_model"] not in models:
+            models = [p["default_model"]] + models
+        return {"provider": p["id"], "models": models}
+    except Exception as e:
+        fallback_list = [p["default_model"]] if p["default_model"] else []
+        return {"provider": p["id"], "models": fallback_list, "warning": str(e)[:200]}
+
+
+@app.post("/chat")
+def chat(req: ChatRequest):
+    check_kill_switch()
+    if not req.messages:
+        raise HTTPException(status_code=400, detail="messages cannot be empty")
+
+    providers = get_providers()
+    by_id = {p["id"]: p for p in providers}
+    primary = by_id.get((req.provider or "kilo").lower()) or providers[0]
+
+    order = [primary]
+    if req.auto_fallback:
+        others = [
+            p for p in providers
+            if p["id"] != primary["id"] and ((not p["requires_key"]) or bool(p["api_key"]))
+        ]
+        others.sort(key=lambda p: p["slow"])
+        order.extend(others)
+
+    sys_text = req.system_prompt or (
+        f"You are a helpful AI assistant powered by {BRAND} (developed by {DEVELOPER})."
+    )
+    formatted_msgs = [{"role": "system", "content": sys_text}] + [
+        {"role": m.role, "content": m.content} for m in req.messages[-20:]
+    ]
+
+    failures: List[Dict[str, str]] = []
+    for idx, p in enumerate(order):
+        if p["requires_key"] and not p["api_key"]:
+            failures.append({"provider": p["name"], "error": "API key not configured on server"})
+            continue
+        chosen_model = req.model if (idx == 0 and req.model) else p["default_model"]
+        try:
+            if p["kind"] == "horde":
+                reply, used_model = call_horde_provider(p, chosen_model, formatted_msgs)
+            else:
+                reply, used_model = call_openai_provider(p, chosen_model, formatted_msgs)
+            return {
+                "reply": reply,
+                "provider": p["name"],
+                "provider_id": p["id"],
+                "model": used_model,
+                "fallback_used": idx > 0,
+                "failures": failures,
+            }
+        except Exception as e:
+            failures.append({"provider": p["name"], "error": str(e)[:220]})
+
+    raise HTTPException(
+        status_code=502,
+        detail={"message": "All providers failed", "failures": failures},
+    )
