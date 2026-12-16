@@ -283,4 +283,5 @@ def status():
     }
 
 
-@app.get("/models
+@app.get("/models/{provider_id}")
+def get_models(provider_id: str):
