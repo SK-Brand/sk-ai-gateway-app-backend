@@ -1,10 +1,5 @@
-import json
-import os
-import re
-import threading
-import time
+import json, os, re, threading, time
 from typing import Any, Dict, List, Optional, Tuple
-
 import requests
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -48,11 +43,11 @@ app.add_middleware(
 
 
 class ChatAttachment(BaseModel):
-    type: str  # "image" or "file"
+    type: str
     name: str
     mime_type: Optional[str] = None
-    data_url: Optional[str] = None  # For images: data:image/jpeg;base64,...
-    text_content: Optional[str] = None  # For text/code/document files
+    data_url: Optional[str] = None
+    text_content: Optional[str] = None
 
 
 class ChatMessage(BaseModel):
@@ -96,8 +91,8 @@ def _default_state() -> Dict[str, Any]:
         "app_enabled": env_enabled,
         "maintenance_message": env_msg,
         "rate_limit_per_minute": DEFAULT_RATE_LIMIT_PER_MINUTE,
-        "blocked_devices": {},  # device_id -> {"reason": ..., "blocked_at": ...}
-        "devices": {},  # device_id -> {"first_seen": ..., "last_seen": ..., "request_count": int, "last_ip": ...}
+        "blocked_devices": {},
+        "devices": {},
         "total_requests": 0,
     }
 
@@ -111,19 +106,21 @@ def _load_state_unlocked() -> Dict[str, Any]:
             raw = json.load(f)
         if isinstance(raw, dict):
             base["app_enabled"] = bool(raw.get("app_enabled", base["app_enabled"]))
-            if isinstance(raw.get("maintenance_message"), str) and raw["maintenance_message"].strip():
-                base["maintenance_message"] = raw["maintenance_message"].strip()
+            msg = raw.get("maintenance_message")
+            if isinstance(msg, str) and msg.strip():
+                base["maintenance_message"] = msg.strip()
             try:
                 rl = int(raw.get("rate_limit_per_minute", base["rate_limit_per_minute"]))
                 base["rate_limit_per_minute"] = max(1, min(1000, rl))
             except Exception:
                 pass
-            if isinstance(raw.get("blocked_devices"), dict):
-                base["blocked_devices"] = raw["blocked_devices"]
-            elif isinstance(raw.get("blocked_devices"), list):
+            bd = raw.get("blocked_devices")
+            if isinstance(bd, dict):
+                base["blocked_devices"] = bd
+            elif isinstance(bd, list):
                 base["blocked_devices"] = {
                     str(d): {"reason": "Blocked by admin", "blocked_at": 0}
-                    for d in raw["blocked_devices"]
+                    for d in bd
                     if str(d).strip()
                 }
             if isinstance(raw.get("devices"), dict):
@@ -228,12 +225,7 @@ def _enforce_device_guards(device_id: str, client_ip: str, count_request: bool =
             devices = _STATE.setdefault("devices", {})
             rec = devices.get(device_id)
             if not isinstance(rec, dict):
-                rec = {
-                    "first_seen": now,
-                    "last_seen": now,
-                    "request_count": 0,
-                    "last_ip": client_ip,
-                }
+                rec = {"first_seen": now, "last_seen": now, "request_count": 0, "last_ip": client_ip}
             rec["last_seen"] = now
             rec["request_count"] = int(rec.get("request_count") or 0) + 1
             rec["last_ip"] = client_ip
@@ -355,10 +347,7 @@ def _effective_provider(
 ) -> Dict[str, Any]:
     copy_p = dict(p)
     resolved_key = _resolve_provider_key(p, custom_key=custom_key, api_keys_map=api_keys_map)
-    if p["kind"] == "horde":
-        copy_p["api_key"] = resolved_key or "0000000000"
-    else:
-        copy_p["api_key"] = resolved_key
+    copy_p["api_key"] = (resolved_key or "0000000000") if p["kind"] == "horde" else resolved_key
     return copy_p
 
 
@@ -389,27 +378,13 @@ def _is_free_model(item: Dict[str, Any]) -> bool:
 
 def _is_vision_model(model_id: str) -> bool:
     low = model_id.lower()
-    vision_hints = (
-        "vision",
-        "gemini",
-        "gpt-4o",
-        "gpt-4-turbo",
-        "claude-3",
-        "claude-4",
-        "qwen2-vl",
-        "qwen2.5-vl",
-        "qwen-vl",
-        "llama-3.2-11b-vision",
-        "llama-3.2-90b-vision",
-        "llama-4",
-        "pixtral",
-        "llava",
-        "neva",
-        "gemma-3",
-        "internvl",
-        "minicpm-v",
+    hints = (
+        "vision", "gemini", "gpt-4o", "gpt-4-turbo", "claude-3", "claude-4",
+        "qwen2-vl", "qwen2.5-vl", "qwen-vl", "llama-3.2-11b-vision",
+        "llama-3.2-90b-vision", "llama-4", "pixtral", "llava", "neva",
+        "gemma-3", "internvl", "minicpm-v",
     )
-    return any(h in low for h in vision_hints)
+    return any(h in low for h in hints)
 
 
 def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -425,43 +400,32 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
         )
         r.raise_for_status()
         items = sorted(r.json(), key=lambda m: m.get("count", 0), reverse=True)
-        detailed: List[Dict[str, Any]] = []
-        seen = set()
+        detailed, seen = [], set()
         for m in items:
             name = str(m.get("name") or "").strip()
             if not name or name in seen:
                 continue
             seen.add(name)
-            count = int(m.get("count") or 0)
+            cnt = int(m.get("count") or 0)
             detailed.append({
                 "id": name,
-                "available": count > 0,
+                "available": cnt > 0,
                 "vision": False,
-                "status": f"Available ({count} workers)" if count > 0 else "Offline",
+                "status": f"Available ({cnt} workers)" if cnt > 0 else "Offline",
             })
             if len(detailed) >= 50:
                 break
         return detailed
 
     if p["requires_key"] and not has_key:
-        default_m = p.get("default_model") or ""
-        return (
-            [{
-                "id": default_m,
-                "available": False,
-                "vision": _is_vision_model(default_m),
-                "status": "API Key Required",
-            }]
-            if default_m
-            else []
-        )
+        dm = p.get("default_model") or ""
+        return [{"id": dm, "available": False, "vision": _is_vision_model(dm), "status": "API Key Required"}] if dm else []
 
     r = requests.get(f"{base}/models", headers=_headers(p), timeout=(10, 25))
     r.raise_for_status()
     data = r.json()
     raw = data.get("data", data.get("models", [])) if isinstance(data, dict) else data
-    out: List[Dict[str, Any]] = []
-    seen = set()
+    out, seen = [], set()
 
     if isinstance(raw, list):
         for item in raw:
@@ -474,19 +438,8 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
                     continue
                 seen.add(mid)
                 vis = _is_vision_model(mid)
-                parts = []
-                if vis:
-                    parts.append("Vision")
-                if is_free:
-                    parts.append("Free")
-                parts.append("Available")
-                out.append({
-                    "id": mid,
-                    "available": True,
-                    "vision": vis,
-                    "status": " • ".join(parts),
-                    "_free": is_free,
-                })
+                tags = [t for t in (("Vision" if vis else ""), ("Free" if is_free else ""), "Available") if t]
+                out.append({"id": mid, "available": True, "vision": vis, "status": " • ".join(tags), "_free": is_free})
             elif isinstance(item, str) and item.strip():
                 mid = item.strip()
                 if mid in seen:
@@ -494,13 +447,8 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
                 seen.add(mid)
                 is_free = _is_free_model({"id": mid})
                 vis = _is_vision_model(mid)
-                out.append({
-                    "id": mid,
-                    "available": True,
-                    "vision": vis,
-                    "status": ("Vision • " if vis else "") + ("Free • Available" if is_free else "Available"),
-                    "_free": is_free,
-                })
+                st = ("Vision • " if vis else "") + ("Free • Available" if is_free else "Available")
+                out.append({"id": mid, "available": True, "vision": vis, "status": st, "_free": is_free})
 
     out.sort(key=lambda x: (not x.get("_free", False), x["id"].lower()))
     trimmed = out[:100]
@@ -517,30 +465,20 @@ def _build_openai_messages(sys_text: str, messages: List[ChatMessage]) -> List[D
         image_atts = [a for a in atts if a.type == "image" and a.data_url]
         file_atts = [a for a in atts if a.type == "file" and a.text_content]
 
-        combined_text = m.content or ""
-        if m.role == "system" and combined_text:
-            combined_text = f"[Context]: {combined_text}"
+        text = m.content or ""
+        if m.role == "system" and text:
+            text = f"[Context]: {text}"
         if file_atts:
-            file_blocks = []
-            for f in file_atts:
-                snippet = (f.text_content or "")[:24000]
-                file_blocks.append(f"[Attached File: {f.name}]\n```\n{snippet}\n```")
-            combined_text = (combined_text + "\n\n" + "\n\n".join(file_blocks)).strip()
+            blocks = [f"[Attached File: {f.name}]\n```\n{(f.text_content or '')[:24000]}\n```" for f in file_atts]
+            text = (text + "\n\n" + "\n\n".join(blocks)).strip()
 
         if image_atts and role == "user":
-            content_parts: List[Dict[str, Any]] = []
-            if combined_text:
-                content_parts.append({"type": "text", "text": combined_text})
-            else:
-                content_parts.append({"type": "text", "text": "Analyze this image."})
+            parts: List[Dict[str, Any]] = [{"type": "text", "text": text or "Analyze this image."}]
             for img in image_atts[:4]:
-                content_parts.append({
-                    "type": "image_url",
-                    "image_url": {"url": img.data_url},
-                })
-            formatted.append({"role": role, "content": content_parts})
+                parts.append({"type": "image_url", "image_url": {"url": img.data_url}})
+            formatted.append({"role": role, "content": parts})
         else:
-            formatted.append({"role": role, "content": combined_text})
+            formatted.append({"role": role, "content": text})
     return formatted
 
 
@@ -550,23 +488,177 @@ def _build_plain_messages(sys_text: str, messages: List[ChatMessage]) -> List[Di
         role = "user" if m.role == "system" else m.role
         atts = m.attachments or []
         file_atts = [a for a in atts if a.type == "file" and a.text_content]
-        combined_text = m.content or ""
-        if m.role == "system" and combined_text:
-            combined_text = f"[Context]: {combined_text}"
+        text = m.content or ""
+        if m.role == "system" and text:
+            text = f"[Context]: {text}"
         if file_atts:
-            file_blocks = [
-                f"[Attached File: {f.name}]\n{(f.text_content or '')[:12000]}"
-                for f in file_atts
-            ]
-            combined_text = (combined_text + "\n\n" + "\n\n".join(file_blocks)).strip()
-        formatted.append({"role": role, "content": combined_text})
+            blocks = [f"[Attached File: {f.name}]\n{(f.text_content or '')[:12000]}" for f in file_atts]
+            text = (text + "\n\n" + "\n\n".join(blocks)).strip()
+        formatted.append({"role": role, "content": text})
     return formatted
 
 
 def _extract_images_from_response(body: Dict[str, Any], reply_text: str) -> List[str]:
     images: List[str] = []
+    valid_prefixes = ("http://", "https://", "data:image/")
 
     def add_img(val: Any) -> None:
-        if isinstance(val, str) and val.strip():
+        if isinstance(val, str):
             s = val.strip()
-            if s.startswith(("http://", "https://", "data:image/")) and s not in
+            if s.startswith(valid_prefixes) and s not in images:
+                images.append(s)
+        elif isinstance(val, dict):
+            for k in ("url", "image_url", "b64_json", "base64"):
+                if val.get(k):
+                    add_img(val.get(k))
+
+    add_img(body.get("image_url") or body.get("image"))
+    for item in (body.get("images") or body.get("data") or []):
+        add_img(item)
+
+    choices = body.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message") or {}
+        if isinstance(msg, dict):
+            for img_item in (msg.get("images") or []):
+                add_img(img_item)
+            c = msg.get("content")
+            if isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict) and part.get("type") in ("image_url", "image"):
+                        add_img(part.get("image_url") or part)
+
+    pattern = r"!\[[^\]]*\]\((https?://[^\s)]+\vert{}data:image/[^\s)]+)\)"
+    for md_url in re.findall(pattern, reply_text):
+        add_img(md_url)
+
+    return images
+
+
+def call_openai_provider(
+    p: Dict[str, Any],
+    model: str,
+    openai_msgs: List[Dict[str, Any]],
+) -> Tuple[str, str, List[str]]:
+    chosen = (model or p["default_model"] or "").strip()
+    if not chosen:
+        avail = [m["id"] for m in fetch_provider_models_detailed(p) if m.get("available")]
+        if not avail:
+            raise RuntimeError("No model specified or available")
+        chosen = avail[0]
+
+    r = requests.post(
+        f"{p['base_url']}/chat/completions",
+        json={"model": chosen, "messages": openai_msgs},
+        headers=_headers(p),
+        timeout=(12, p["timeout"]),
+    )
+    if r.status_code >= 400:
+        raise RuntimeError(f"HTTP {r.status_code}: {(r.text or '')[:220]}")
+    body = r.json()
+    msg_obj = (body.get("choices") or [{}])[0].get("message") or {}
+    content = msg_obj.get("content")
+    if isinstance(content, list):
+        content = "\n".join(
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") != "image_url"
+        )
+    reply = str(content or "").strip()
+    images = _extract_images_from_response(body, reply)
+    if not reply and not images:
+        raise RuntimeError("Empty response")
+    if not reply and images:
+        reply = "Generated image"
+    return reply, str(body.get("model") or chosen), images
+
+
+def _format_horde_prompt(messages: List[Dict[str, str]]) -> str:
+    parts = [f"{m['role'].capitalize()}: {m['content']}" for m in messages[-12:]]
+    parts.append("Assistant:")
+    return "\n".join(parts)
+
+
+def call_horde_provider(p: Dict[str, Any], model: str, messages: List[Dict[str, str]]) -> Tuple[str, str, List[str]]:
+    base = p["base_url"]
+    h = _headers(p)
+    payload: Dict[str, Any] = {
+        "prompt": _format_horde_prompt(messages),
+        "slow_workers": True,
+        "params": {"max_length": 350, "temperature": 0.7, "top_p": 0.9, "stop_sequence": ["User:"]},
+    }
+    chosen = (model or p["default_model"] or "").strip()
+    if chosen and chosen.lower() != "any available model":
+        payload["models"] = [chosen]
+
+    r = requests.post(f"{base}/generate/text/async", json=payload, headers=h, timeout=(12, 30))
+    if r.status_code >= 400:
+        raise RuntimeError(f"HTTP {r.status_code}: {(r.text or '')[:220]}")
+    job_id = r.json().get("id")
+    if not job_id:
+        raise RuntimeError("No job id from AI Horde")
+
+    deadline = time.time() + min(p["timeout"], 180)
+    while time.time() < deadline:
+        time.sleep(3)
+        st = requests.get(f"{base}/generate/text/status/{job_id}", headers=h, timeout=(10, 20)).json()
+        if st.get("faulted"):
+            raise RuntimeError("AI Horde job faulted")
+        if st.get("done"):
+            gens = st.get("generations") or []
+            if not gens:
+                raise RuntimeError("No generation returned")
+            reply = str(gens[0].get("text") or "").split("\nUser:")[0].strip()
+            if not reply:
+                raise RuntimeError("Empty generation")
+            return reply, str(gens[0].get("model") or chosen or "horde"), []
+    raise RuntimeError("AI Horde timed out while queued")
+
+
+@app.get("/")
+def root():
+    return {
+        "app": APP_NAME,
+        "brand": BRAND,
+        "developer": DEVELOPER,
+        "owner": OWNER,
+        "version": VERSION,
+        "enabled": is_app_enabled(),
+    }
+
+
+@app.get("/status")
+async def status(
+    request: Request,
+    x_device_id: Optional[str] = Header(default=None, alias="X-Device-Id"),
+):
+    device_id = await _extract_device_id(request, x_device_id)
+    _enforce_device_guards(device_id, _extract_client_ip(request), count_request=False)
+    enabled = is_app_enabled()
+    providers = get_providers()
+    return {
+        "enabled": enabled,
+        "message": "OK" if enabled else maintenance_message(),
+        "brand": BRAND,
+        "developer": DEVELOPER,
+        "owner": OWNER,
+        "providers": [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "default_model": p["default_model"],
+                "requires_key": p["requires_key"],
+                "configured": (not p["requires_key"]) or bool(p["api_key"]),
+                "slow": p["slow"],
+                "supports_vision": p.get("supports_vision", False),
+            }
+            for p in providers
+        ],
+    }
+
+
+@app.get("/models/{provider_id}")
+async def get_models(
+    provider_id: str,
+    request: Request,
+    
