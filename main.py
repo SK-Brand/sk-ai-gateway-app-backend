@@ -419,3 +419,4 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
     if p["kind"] == "horde":
         r = requests.get(
             f"{base}/status/models"
+    )
