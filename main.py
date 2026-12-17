@@ -418,5 +418,155 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     if p["kind"] == "horde":
         r = requests.get(
-            f"{base}/status/models"
-    )
+            f"{base}/status/models",
+            params={"type": "text"},
+            headers=_headers(p),
+            timeout=(10, 25),
+        )
+        r.raise_for_status()
+        items = sorted(r.json(), key=lambda m: m.get("count", 0), reverse=True)
+        detailed: List[Dict[str, Any]] = []
+        seen = set()
+        for m in items:
+            name = str(m.get("name") or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            count = int(m.get("count") or 0)
+            detailed.append({
+                "id": name,
+                "available": count > 0,
+                "vision": False,
+                "status": f"Available ({count} workers)" if count > 0 else "Offline",
+            })
+            if len(detailed) >= 50:
+                break
+        return detailed
+
+    if p["requires_key"] and not has_key:
+        default_m = p.get("default_model") or ""
+        return (
+            [{
+                "id": default_m,
+                "available": False,
+                "vision": _is_vision_model(default_m),
+                "status": "API Key Required",
+            }]
+            if default_m
+            else []
+        )
+
+    r = requests.get(f"{base}/models", headers=_headers(p), timeout=(10, 25))
+    r.raise_for_status()
+    data = r.json()
+    raw = data.get("data", data.get("models", [])) if isinstance(data, dict) else data
+    out: List[Dict[str, Any]] = []
+    seen = set()
+
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                mid = str(item.get("id") or item.get("name") or "").removeprefix("models/").strip()
+                if not mid or mid in seen:
+                    continue
+                is_free = _is_free_model(item)
+                if p["id"] == "kilo" and not has_key and not is_free:
+                    continue
+                seen.add(mid)
+                vis = _is_vision_model(mid)
+                parts = []
+                if vis:
+                    parts.append("Vision")
+                if is_free:
+                    parts.append("Free")
+                parts.append("Available")
+                out.append({
+                    "id": mid,
+                    "available": True,
+                    "vision": vis,
+                    "status": " • ".join(parts),
+                    "_free": is_free,
+                })
+            elif isinstance(item, str) and item.strip():
+                mid = item.strip()
+                if mid in seen:
+                    continue
+                seen.add(mid)
+                is_free = _is_free_model({"id": mid})
+                vis = _is_vision_model(mid)
+                out.append({
+                    "id": mid,
+                    "available": True,
+                    "vision": vis,
+                    "status": ("Vision • " if vis else "") + ("Free • Available" if is_free else "Available"),
+                    "_free": is_free,
+                })
+
+    out.sort(key=lambda x: (not x.get("_free", False), x["id"].lower()))
+    trimmed = out[:100]
+    for entry in trimmed:
+        entry.pop("_free", None)
+    return trimmed
+
+
+def _build_openai_messages(sys_text: str, messages: List[ChatMessage]) -> List[Dict[str, Any]]:
+    formatted: List[Dict[str, Any]] = [{"role": "system", "content": sys_text}]
+    for m in messages[-20:]:
+        role = "user" if m.role == "system" else m.role
+        atts = m.attachments or []
+        image_atts = [a for a in atts if a.type == "image" and a.data_url]
+        file_atts = [a for a in atts if a.type == "file" and a.text_content]
+
+        combined_text = m.content or ""
+        if m.role == "system" and combined_text:
+            combined_text = f"[Context]: {combined_text}"
+        if file_atts:
+            file_blocks = []
+            for f in file_atts:
+                snippet = (f.text_content or "")[:24000]
+                file_blocks.append(f"[Attached File: {f.name}]\n```\n{snippet}\n```")
+            combined_text = (combined_text + "\n\n" + "\n\n".join(file_blocks)).strip()
+
+        if image_atts and role == "user":
+            content_parts: List[Dict[str, Any]] = []
+            if combined_text:
+                content_parts.append({"type": "text", "text": combined_text})
+            else:
+                content_parts.append({"type": "text", "text": "Analyze this image."})
+            for img in image_atts[:4]:
+                content_parts.append({
+                    "type": "image_url",
+                    "image_url": {"url": img.data_url},
+                })
+            formatted.append({"role": role, "content": content_parts})
+        else:
+            formatted.append({"role": role, "content": combined_text})
+    return formatted
+
+
+def _build_plain_messages(sys_text: str, messages: List[ChatMessage]) -> List[Dict[str, str]]:
+    formatted: List[Dict[str, str]] = [{"role": "system", "content": sys_text}]
+    for m in messages[-20:]:
+        role = "user" if m.role == "system" else m.role
+        atts = m.attachments or []
+        file_atts = [a for a in atts if a.type == "file" and a.text_content]
+        combined_text = m.content or ""
+        if m.role == "system" and combined_text:
+            combined_text = f"[Context]: {combined_text}"
+        if file_atts:
+            file_blocks = [
+                f"[Attached File: {f.name}]\n{(f.text_content or '')[:12000]}"
+                for f in file_atts
+            ]
+            combined_text = (combined_text + "\n\n" + "\n\n".join(file_blocks)).strip()
+        formatted.append({"role": role, "content": combined_text})
+    return formatted
+
+
+def _extract_images_from_response(body: Dict[str, Any], reply_text: str) -> List[str]:
+    images: List[str] = []
+
+    def add_img(val: Any) -> None:
+        if isinstance(val, str) and val.strip():
+            s = val.strip()
+            if s.startswith(("http://", "https://", "data:image/")) and s not in
