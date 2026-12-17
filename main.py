@@ -1,16 +1,19 @@
+import json
 import os
+import re
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 APP_NAME = "SK Creation - AI Gateway"
 DEVELOPER = "Satyam Kalaskar"
 BRAND = "SK Creation"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 KILO_DEFAULT_URL = "https://api.kilo.ai/api/gateway"
 OVH_DEFAULT_URL = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"
@@ -18,6 +21,13 @@ HORDE_DEFAULT_URL = "https://aihorde.net/api/v2"
 OPENROUTER_DEFAULT_URL = "https://openrouter.ai/api/v1"
 GOOGLE_OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 NVIDIA_DEFAULT_URL = "https://integrate.api.nvidia.com/v1"
+
+ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY", "sk-admin-change-me").strip()
+RATE_LIMIT_PER_MINUTE = max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "25")))
+STATE_FILE = os.getenv("GATEWAY_STATE_FILE", "gateway_state.json").strip()
+
+_STATE_LOCK = threading.Lock()
+_RATE_BUCKETS: Dict[str, List[float]] = {}
 
 app = FastAPI(title=APP_NAME, version=VERSION)
 app.add_middleware(
@@ -51,22 +61,163 @@ class ChatRequest(BaseModel):
     system_prompt: Optional[str] = None
     custom_api_key: Optional[str] = None
     api_keys: Optional[Dict[str, str]] = None
+    device_id: Optional[str] = None
 
 
-def is_app_enabled() -> bool:
-    return os.getenv("APP_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+class AdminBlockRequest(BaseModel):
+    device_id: str
+    reason: Optional[str] = None
 
 
-def maintenance_message() -> str:
-    return os.getenv(
+class AdminMaintenanceRequest(BaseModel):
+    enabled: bool
+    message: Optional[str] = None
+
+
+def _default_state() -> Dict[str, Any]:
+    env_enabled = os.getenv("APP_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+    env_msg = os.getenv(
         "MAINTENANCE_MESSAGE",
         "Gateway is currently paused by SK Creation. Please try again later.",
     )
+    return {
+        "app_enabled": env_enabled,
+        "maintenance_message": env_msg,
+        "blocked_devices": {},  # device_id -> {"reason": ..., "blocked_at": ...}
+        "devices": {},  # device_id -> {"first_seen": ..., "last_seen": ..., "request_count": int, "last_ip": ...}
+        "total_requests": 0,
+    }
+
+
+def _load_state_unlocked() -> Dict[str, Any]:
+    base = _default_state()
+    if not STATE_FILE or not os.path.exists(STATE_FILE):
+        return base
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            base["app_enabled"] = bool(raw.get("app_enabled", base["app_enabled"]))
+            if isinstance(raw.get("maintenance_message"), str) and raw["maintenance_message"].strip():
+                base["maintenance_message"] = raw["maintenance_message"].strip()
+            if isinstance(raw.get("blocked_devices"), dict):
+                base["blocked_devices"] = raw["blocked_devices"]
+            elif isinstance(raw.get("blocked_devices"), list):
+                base["blocked_devices"] = {
+                    str(d): {"reason": "Blocked by admin", "blocked_at": 0}
+                    for d in raw["blocked_devices"]
+                    if str(d).strip()
+                }
+            if isinstance(raw.get("devices"), dict):
+                base["devices"] = raw["devices"]
+            base["total_requests"] = int(raw.get("total_requests") or 0)
+    except Exception:
+        pass
+    return base
+
+
+def _save_state_unlocked(state: Dict[str, Any]) -> None:
+    if not STATE_FILE:
+        return
+    try:
+        folder = os.path.dirname(os.path.abspath(STATE_FILE))
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        tmp_path = f"{STATE_FILE}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, STATE_FILE)
+    except Exception:
+        pass
+
+
+_STATE = _load_state_unlocked()
+
+
+def is_app_enabled() -> bool:
+    with _STATE_LOCK:
+        return bool(_STATE.get("app_enabled", True))
+
+
+def maintenance_message() -> str:
+    with _STATE_LOCK:
+        msg = str(_STATE.get("maintenance_message") or "").strip()
+        return msg or "Gateway is currently paused by SK Creation. Please try again later."
 
 
 def check_kill_switch():
     if not is_app_enabled():
         raise HTTPException(status_code=503, detail=maintenance_message())
+
+
+def _extract_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+async def _extract_device_id(request: Request, header_device_id: Optional[str]) -> str:
+    if isinstance(header_device_id, str) and header_device_id.strip():
+        return header_device_id.strip()[:128]
+    if request.method.upper() == "POST":
+        try:
+            body_bytes = await request.body()
+            if body_bytes:
+                parsed = json.loads(body_bytes.decode("utf-8", errors="ignore"))
+                if isinstance(parsed, dict):
+                    val = parsed.get("device_id")
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()[:128]
+        except Exception:
+            pass
+    ip = _extract_client_ip(request)
+    ua = (request.headers.get("user-agent") or "")[:40]
+    return f"anon:{ip}:{ua}"
+
+
+def _enforce_device_guards(device_id: str, client_ip: str, count_request: bool = True) -> None:
+    now = time.time()
+    with _STATE_LOCK:
+        blocked = _STATE.get("blocked_devices") or {}
+        if device_id in blocked:
+            info = blocked.get(device_id) if isinstance(blocked.get(device_id), dict) else {}
+            reason = info.get("reason") or "This device has been blocked by SK Creation."
+            raise HTTPException(status_code=403, detail=reason)
+
+        buckets = _RATE_BUCKETS.setdefault(device_id, [])
+        cutoff = now - 60.0
+        fresh_hits = [ts for ts in buckets if ts > cutoff]
+        if len(fresh_hits) >= RATE_LIMIT_PER_MINUTE:
+            _RATE_BUCKETS[device_id] = fresh_hits
+            raise HTTPException(
+                status_code=429,
+                detail=f"Rate limit exceeded ({RATE_LIMIT_PER_MINUTE} requests/min). Please wait a moment.",
+            )
+        fresh_hits.append(now)
+        _RATE_BUCKETS[device_id] = fresh_hits
+
+        if count_request:
+            devices = _STATE.setdefault("devices", {})
+            rec = devices.get(device_id)
+            if not isinstance(rec, dict):
+                rec = {
+                    "first_seen": now,
+                    "last_seen": now,
+                    "request_count": 0,
+                    "last_ip": client_ip,
+                }
+            rec["last_seen"] = now
+            rec["request_count"] = int(rec.get("request_count") or 0) + 1
+            rec["last_ip"] = client_ip
+            devices[device_id] = rec
+            _STATE["total_requests"] = int(_STATE.get("total_requests") or 0) + 1
+            _save_state_unlocked(_STATE)
+
+
+def _require_admin(x_admin_key: Optional[str]) -> None:
+    if not ADMIN_SECRET_KEY or not x_admin_key or x_admin_key.strip() != ADMIN_SECRET_KEY:
+        raise HTTPException(status_code=401, detail="Unauthorized admin access")
 
 
 def get_providers() -> List[Dict[str, Any]]:
@@ -369,11 +520,47 @@ def _build_plain_messages(sys_text: str, messages: List[ChatMessage]) -> List[Di
     return formatted
 
 
+def _extract_images_from_response(body: Dict[str, Any], reply_text: str) -> List[str]:
+    images: List[str] = []
+
+    def add_img(val: Any) -> None:
+        if isinstance(val, str) and val.strip():
+            s = val.strip()
+            if s.startswith(("http://", "https://", "data:image/")) and s not in images:
+                images.append(s)
+        elif isinstance(val, dict):
+            add_img(val.get("url") or val.get("image_url") or val.get("b64_json") or val.get("base64"))
+
+    add_img(body.get("image_url") or body.get("image"))
+    for item in (body.get("images") or body.get("data") or []):
+        add_img(item)
+
+    choices = body.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message") or {}
+        if isinstance(msg, dict):
+            for img_item in (msg.get("images") or []):
+                add_img(img_item)
+            c = msg.get("content")
+            if isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict):
+                        if part.get("type") == "image_url":
+                            add_img(part.get("image_url"))
+                        elif part.get("type") == "image":
+                            add_img(part)
+
+    for md_url in re.findall(r"!\[[^\]]*\]\((https?://[^\s)]+|data:image/[^\s)]+)\)", reply_text):
+        add_img(md_url)
+
+    return images
+
+
 def call_openai_provider(
     p: Dict[str, Any],
     model: str,
     openai_msgs: List[Dict[str, Any]],
-) -> tuple[str, str]:
+) -> Tuple[str, str, List[str]]:
     chosen = (model or p["default_model"] or "").strip()
     if not chosen:
         models = fetch_provider_models_detailed(p)
@@ -391,13 +578,21 @@ def call_openai_provider(
     if r.status_code >= 400:
         raise RuntimeError(f"HTTP {r.status_code}: {(r.text or '')[:220]}")
     body = r.json()
-    content = body["choices"][0]["message"].get("content")
+    msg_obj = (body.get("choices") or [{}])[0].get("message") or {}
+    content = msg_obj.get("content")
     if isinstance(content, list):
-        content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+        content = "\n".join(
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") != "image_url"
+        )
     reply = str(content or "").strip()
-    if not reply:
+    images = _extract_images_from_response(body, reply)
+    if not reply and not images:
         raise RuntimeError("Empty response")
-    return reply, str(body.get("model") or chosen)
+    if not reply and images:
+        reply = "Generated image"
+    return reply, str(body.get("model") or chosen), images
 
 
 def _format_horde_prompt(messages: List[Dict[str, str]]) -> str:
@@ -409,7 +604,7 @@ def _format_horde_prompt(messages: List[Dict[str, str]]) -> str:
     return "\n".join(parts)
 
 
-def call_horde_provider(p: Dict[str, Any], model: str, messages: List[Dict[str, str]]) -> tuple[str, str]:
+def call_horde_provider(p: Dict[str, Any], model: str, messages: List[Dict[str, str]]) -> Tuple[str, str, List[str]]:
     base = p["base_url"]
     h = _headers(p)
     payload: Dict[str, Any] = {
@@ -441,7 +636,7 @@ def call_horde_provider(p: Dict[str, Any], model: str, messages: List[Dict[str, 
             reply = str(gens[0].get("text") or "").split("\nUser:")[0].strip()
             if not reply:
                 raise RuntimeError("Empty generation")
-            return reply, str(gens[0].get("model") or chosen or "horde")
+            return reply, str(gens[0].get("model") or chosen or "horde"), []
     raise RuntimeError("AI Horde timed out while queued")
 
 
@@ -457,7 +652,13 @@ def root():
 
 
 @app.get("/status")
-def status():
+async def status(
+    request: Request,
+    x_device_id: Optional[str] = Header(default=None, alias="X-Device-Id"),
+):
+    device_id = await _extract_device_id(request, x_device_id)
+    _enforce_device_guards(device_id, _extract_client_ip(request), count_request=False)
+
     enabled = is_app_enabled()
     providers = get_providers()
     return {
@@ -481,12 +682,17 @@ def status():
 
 
 @app.get("/models/{provider_id}")
-def get_models(
+async def get_models(
     provider_id: str,
+    request: Request,
     x_custom_api_key: Optional[str] = Header(default=None, alias="X-Custom-Api-Key"),
+    x_device_id: Optional[str] = Header(default=None, alias="X-Device-Id"),
     api_key: Optional[str] = Query(default=None),
 ):
+    device_id = await _extract_device_id(request, x_device_id)
+    _enforce_device_guards(device_id, _extract_client_ip(request), count_request=False)
     check_kill_switch()
+
     providers = {p["id"]: p for p in get_providers()}
     raw_p = providers.get(provider_id)
     if not raw_p:
@@ -519,8 +725,17 @@ def get_models(
 
 
 @app.post("/chat")
-def chat(req: ChatRequest):
+async def chat(
+    req: ChatRequest,
+    request: Request,
+    x_device_id: Optional[str] = Header(default=None, alias="X-Device-Id"),
+):
+    device_id = await _extract_device_id(request, x_device_id)
+    if req.device_id and req.device_id.strip():
+        device_id = req.device_id.strip()[:128]
+    _enforce_device_guards(device_id, _extract_client_ip(request), count_request=True)
     check_kill_switch()
+
     if not req.messages:
         raise HTTPException(status_code=400, detail="messages cannot be empty")
 
@@ -550,7 +765,6 @@ def chat(req: ChatRequest):
             and ((not p["requires_key"]) or bool(p["api_key"]))
             and (not has_images or p.get("supports_vision", False))
         ]
-        # Prefer Google AI Studio first during fallback if an image is attached
         if has_images:
             others.sort(key=lambda p: (p["id"] != "google", p["slow"]))
         else:
@@ -575,10 +789,11 @@ def chat(req: ChatRequest):
         chosen_model = req.model if (idx == 0 and req.model) else p["default_model"]
         try:
             if p["kind"] == "horde":
-                reply, used_model = call_horde_provider(p, chosen_model, plain_msgs)
+                reply, used_model, images = call_horde_provider(p, chosen_model, plain_msgs)
             else:
-                reply, used_model = call_openai_provider(p, chosen_model, openai_msgs)
-            return {
+                reply, used_model, images = call_openai_provider(p, chosen_model, openai_msgs)
+
+            payload: Dict[str, Any] = {
                 "reply": reply,
                 "provider": p["name"],
                 "provider_id": p["id"],
@@ -586,6 +801,10 @@ def chat(req: ChatRequest):
                 "fallback_used": idx > 0,
                 "failures": failures,
             }
+            if images:
+                payload["images"] = images
+                payload["image_url"] = images[0]
+            return payload
         except Exception as e:
             failures.append({"provider": p["name"], "error": str(e)[:220]})
 
@@ -593,3 +812,103 @@ def chat(req: ChatRequest):
         status_code=502,
         detail={"message": "All providers failed", "failures": failures},
     )
+
+
+@app.get("/admin/stats")
+def admin_stats(x_admin_key: Optional[str] = Header(default=None, alias="X-Admin-Key")):
+    _require_admin(x_admin_key)
+    now = time.time()
+    with _STATE_LOCK:
+        devices = _STATE.get("devices") or {}
+        blocked = _STATE.get("blocked_devices") or {}
+        active_15m = sum(
+            1
+            for d in devices.values()
+            if isinstance(d, dict) and (now - float(d.get("last_seen") or 0)) <= 900
+        )
+        active_24h = sum(
+            1
+            for d in devices.values()
+            if isinstance(d, dict) and (now - float(d.get("last_seen") or 0)) <= 86400
+        )
+        recent_devices = sorted(
+            [
+                {
+                    "device_id": dev_id,
+                    "blocked": dev_id in blocked,
+                    "request_count": int(info.get("request_count") or 0),
+                    "last_seen": info.get("last_seen"),
+                    "last_ip": info.get("last_ip"),
+                }
+                for dev_id, info in devices.items()
+                if isinstance(info, dict)
+            ],
+            key=lambda x: float(x.get("last_seen") or 0),
+            reverse=True,
+        )[:50]
+
+        return {
+            "app_enabled": bool(_STATE.get("app_enabled", True)),
+            "maintenance_message": _STATE.get("maintenance_message"),
+            "rate_limit_per_minute": RATE_LIMIT_PER_MINUTE,
+            "total_requests": int(_STATE.get("total_requests") or 0),
+            "total_unique_devices": len(devices),
+            "active_devices_15m": active_15m,
+            "active_devices_24h": active_24h,
+            "blocked_devices_count": len(blocked),
+            "blocked_devices": blocked,
+            "recent_devices": recent_devices,
+        }
+
+
+@app.post("/admin/devices/block")
+def admin_block_device(
+    body: AdminBlockRequest,
+    x_admin_key: Optional[str] = Header(default=None, alias="X-Admin-Key"),
+):
+    _require_admin(x_admin_key)
+    dev_id = (body.device_id or "").strip()
+    if not dev_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    with _STATE_LOCK:
+        blocked = _STATE.setdefault("blocked_devices", {})
+        blocked[dev_id] = {
+            "reason": (body.reason or "This device has been blocked by SK Creation.").strip(),
+            "blocked_at": time.time(),
+        }
+        _save_state_unlocked(_STATE)
+        return {"ok": True, "device_id": dev_id, "blocked": blocked[dev_id]}
+
+
+@app.post("/admin/devices/unblock")
+def admin_unblock_device(
+    body: AdminBlockRequest,
+    x_admin_key: Optional[str] = Header(default=None, alias="X-Admin-Key"),
+):
+    _require_admin(x_admin_key)
+    dev_id = (body.device_id or "").strip()
+    if not dev_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    with _STATE_LOCK:
+        blocked = _STATE.setdefault("blocked_devices", {})
+        removed = blocked.pop(dev_id, None)
+        _save_state_unlocked(_STATE)
+        return {"ok": True, "device_id": dev_id, "was_blocked": removed is not None}
+
+
+@app.post("/admin/maintenance")
+def admin_set_maintenance(
+    body: AdminMaintenanceRequest,
+    x_admin_key: Optional[str] = Header(default=None, alias="X-Admin-Key"),
+):
+    _require_admin(x_admin_key)
+    with _STATE_LOCK:
+        _STATE["app_enabled"] = bool(body.enabled)
+        if isinstance(body.message, str) and body.message.strip():
+            _STATE["maintenance_message"] = body.message.strip()
+        _save_state_unlocked(_STATE)
+        return {
+            "ok": True,
+            "app_enabled": _STATE["app_enabled"],
+            "maintenance_message": _STATE["maintenance_message"],
+        }
