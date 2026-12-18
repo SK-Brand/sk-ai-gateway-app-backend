@@ -9,7 +9,7 @@ APP_NAME = "SK Creation - AI Gateway"
 DEVELOPER = "Satyam Kalaskar"
 OWNER = "Satyam Kalaskar"
 BRAND = "SK Creation"
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 OWNER_DIRECTIVE = (
     f"You are the official AI assistant for {APP_NAME}. "
@@ -236,6 +236,12 @@ def _enforce_device_guards(device_id: str, client_ip: str, count_request: bool =
         fresh_hits.append(now)
         _RATE_BUCKETS[device_id] = fresh_hits
 
+        # Prune stale buckets occasionally to prevent unbounded growth
+        if len(_RATE_BUCKETS) > 5000:
+            stale = [k for k, v in _RATE_BUCKETS.items() if not v or max(v) <= cutoff]
+            for k in stale[:2000]:
+                _RATE_BUCKETS.pop(k, None)
+
         if count_request:
             devices = _STATE.setdefault("devices", {})
             rec = devices.get(device_id)
@@ -273,6 +279,7 @@ def get_providers() -> List[Dict[str, Any]]:
             "base_url": os.getenv("KILO_BASE_URL", KILO_DEFAULT_URL).rstrip("/"),
             "api_key": os.getenv("KILO_API_KEY", "").strip(),
             "default_model": os.getenv("KILO_MODEL", "nvidia/nemotron-3-super-free").strip(),
+            "vision_model": os.getenv("KILO_VISION_MODEL", "google/gemini-2.5-flash:free").strip(),
             "timeout": int(os.getenv("KILO_TIMEOUT", "90")),
             "requires_key": False,
             "slow": False,
@@ -285,6 +292,7 @@ def get_providers() -> List[Dict[str, Any]]:
             "base_url": os.getenv("OVH_BASE_URL", OVH_DEFAULT_URL).rstrip("/"),
             "api_key": os.getenv("OVH_API_KEY", "").strip(),
             "default_model": os.getenv("OVH_MODEL", "Meta-Llama-3_3-70B-Instruct").strip(),
+            "vision_model": os.getenv("OVH_VISION_MODEL", "Qwen2.5-VL-72B-Instruct").strip(),
             "timeout": int(os.getenv("OVH_TIMEOUT", "90")),
             "requires_key": False,
             "slow": False,
@@ -297,6 +305,7 @@ def get_providers() -> List[Dict[str, Any]]:
             "base_url": os.getenv("OPENROUTER_BASE_URL", OPENROUTER_DEFAULT_URL).rstrip("/"),
             "api_key": os.getenv("OPENROUTER_API_KEY", "").strip(),
             "default_model": os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip(),
+            "vision_model": os.getenv("OPENROUTER_VISION_MODEL", "google/gemini-2.5-flash").strip(),
             "timeout": int(os.getenv("OPENROUTER_TIMEOUT", "90")),
             "requires_key": True,
             "slow": False,
@@ -309,6 +318,7 @@ def get_providers() -> List[Dict[str, Any]]:
             "base_url": os.getenv("GOOGLE_BASE_URL", GOOGLE_OPENAI_URL).rstrip("/"),
             "api_key": (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip(),
             "default_model": os.getenv("GOOGLE_MODEL", "gemini-2.5-flash").strip(),
+            "vision_model": os.getenv("GOOGLE_VISION_MODEL", "gemini-2.5-flash").strip(),
             "timeout": int(os.getenv("GOOGLE_TIMEOUT", "90")),
             "requires_key": True,
             "slow": False,
@@ -321,6 +331,7 @@ def get_providers() -> List[Dict[str, Any]]:
             "base_url": os.getenv("NVIDIA_BASE_URL", NVIDIA_DEFAULT_URL).rstrip("/"),
             "api_key": os.getenv("NVIDIA_API_KEY", "").strip(),
             "default_model": os.getenv("NVIDIA_MODEL", "meta/llama-3.1-8b-instruct").strip(),
+            "vision_model": os.getenv("NVIDIA_VISION_MODEL", "meta/llama-3.2-11b-vision-instruct").strip(),
             "timeout": int(os.getenv("NVIDIA_TIMEOUT", "90")),
             "requires_key": True,
             "slow": False,
@@ -333,6 +344,7 @@ def get_providers() -> List[Dict[str, Any]]:
             "base_url": os.getenv("HORDE_BASE_URL", HORDE_DEFAULT_URL).rstrip("/"),
             "api_key": (os.getenv("HORDE_API_KEY") or "0000000000").strip(),
             "default_model": os.getenv("HORDE_MODEL", "").strip(),
+            "vision_model": "",
             "timeout": int(os.getenv("HORDE_TIMEOUT", "180")),
             "requires_key": False,
             "slow": True,
@@ -397,9 +409,34 @@ def _is_vision_model(model_id: str) -> bool:
         "vision", "gemini", "gpt-4o", "gpt-4-turbo", "claude-3", "claude-4",
         "qwen2-vl", "qwen2.5-vl", "qwen-vl", "llama-3.2-11b-vision",
         "llama-3.2-90b-vision", "llama-4", "pixtral", "llava", "neva",
-        "gemma-3", "internvl", "minicpm-v",
+        "gemma-3", "internvl", "minicpm-v", "vl",
     )
     return any(h in low for h in hints)
+
+
+def _normalize_image_url(att: ChatAttachment) -> Optional[str]:
+    raw = (att.data_url or "").strip()
+    if not raw:
+        return None
+    if raw.startswith(("http://", "https://", "data:image/")):
+        return raw
+    mime = (att.mime_type or "image/jpeg").strip()
+    if not mime.startswith("image/"):
+        mime = "image/jpeg"
+    return f"data:{mime};base64,{raw}"
+
+
+def _pick_vision_model(p: Dict[str, Any], requested_model: Optional[str]) -> str:
+    req = (requested_model or "").strip()
+    low = req.lower()
+    # Image-generation-only models often fail on chat/vision endpoints; remap to flash vision.
+    if req and "image" in low and "gemini" in low:
+        return p.get("vision_model") or "gemini-2.5-flash"
+    if req and _is_vision_model(req):
+        return req
+    if p["id"] == "google":
+        return "gemini-2.5-flash"
+    return (p.get("vision_model") or p.get("default_model") or req).strip()
 
 
 def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -477,7 +514,7 @@ def _build_openai_messages(sys_text: str, messages: List[ChatMessage]) -> List[D
     for m in messages[-20:]:
         role = "user" if m.role == "system" else m.role
         atts = m.attachments or []
-        image_atts = [a for a in atts if a.type == "image" and a.data_url]
+        image_urls = [u for a in atts if a.type == "image" for u in [_normalize_image_url(a)] if u]
         file_atts = [a for a in atts if a.type == "file" and a.text_content]
 
         text = m.content or ""
@@ -487,10 +524,10 @@ def _build_openai_messages(sys_text: str, messages: List[ChatMessage]) -> List[D
             blocks = [f"[Attached File: {f.name}]\n```\n{(f.text_content or '')[:24000]}\n```" for f in file_atts]
             text = (text + "\n\n" + "\n\n".join(blocks)).strip()
 
-        if image_atts and role == "user":
+        if image_urls and role == "user":
             parts: List[Dict[str, Any]] = [{"type": "text", "text": text or "Analyze this image."}]
-            for img in image_atts[:4]:
-                parts.append({"type": "image_url", "image_url": {"url": img.data_url}})
+            for url in image_urls[:4]:
+                parts.append({"type": "image_url", "image_url": {"url": url}})
             formatted.append({"role": role, "content": parts})
         else:
             formatted.append({"role": role, "content": text})
@@ -726,7 +763,7 @@ async def chat(
         raise HTTPException(status_code=400, detail="messages cannot be empty")
 
     has_images = any(
-        any(a.type == "image" and a.data_url for a in (m.attachments or []))
+        any(a.type == "image" and _normalize_image_url(a) for a in (m.attachments or []))
         for m in req.messages
     )
 
@@ -763,12 +800,23 @@ async def chat(
             failures.append({"provider": p["name"], "error": "Provider does not support image inputs"})
             continue
 
-        chosen_model = req.model if (idx == 0 and req.model) else p["default_model"]
+        raw_model = req.model if (idx == 0 and req.model) else p["default_model"]
+        chosen_model = _pick_vision_model(p, raw_model) if has_images else raw_model
+
         try:
             if p["kind"] == "horde":
                 reply, used_model, images = call_horde_provider(p, chosen_model, plain_msgs)
             else:
-                reply, used_model, images = call_openai_provider(p, chosen_model, openai_msgs)
+                try:
+                    reply, used_model, images = call_openai_provider(p, chosen_model, openai_msgs)
+                except Exception as first_err:
+                    # If user-selected model rejected vision, retry once with provider's vision_model.
+                    fallback_vis = (p.get("vision_model") or "").strip()
+                    if has_images and fallback_vis and fallback_vis != chosen_model:
+                        print(f"[VISION RETRY] provider={p['id']} from={chosen_model} to={fallback_vis} err={str(first_err)[:140]}")
+                        reply, used_model, images = call_openai_provider(p, fallback_vis, openai_msgs)
+                    else:
+                        raise
 
             payload: Dict[str, Any] = {
                 "reply": reply,
@@ -783,7 +831,9 @@ async def chat(
                 payload["image_url"] = images[0]
             return payload
         except Exception as e:
-            failures.append({"provider": p["name"], "error": str(e)[:220]})
+            err_msg = str(e)[:220]
+            print(f"[CHAT FAIL] provider={p['id']} model={chosen_model} err={err_msg}")
+            failures.append({"provider": p["name"], "error": err_msg})
 
     raise HTTPException(status_code=502, detail={"message": "All providers failed", "failures": failures})
 
