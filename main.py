@@ -9,7 +9,7 @@ APP_NAME = "SK Creation - AI Gateway"
 DEVELOPER = "Satyam Kalaskar"
 OWNER = "Satyam Kalaskar"
 BRAND = "SK Creation"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 OWNER_DIRECTIVE = (
     f"You are the official AI assistant for {APP_NAME}. "
@@ -29,16 +29,31 @@ ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY", "sk-admin-change-me").strip()
 DEFAULT_RATE_LIMIT_PER_MINUTE = max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "25")))
 STATE_FILE = os.getenv("GATEWAY_STATE_FILE", "gateway_state.json").strip()
 
-_STATE_LOCK = threading.Lock()
+_STATE_LOCK = threading.RLock()
 _RATE_BUCKETS: Dict[str, List[float]] = {}
+
+ALLOWED_ORIGINS = [
+    "https://sk-ai-gateway-panel.netlify.app",
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5500",
+]
+extra_origins = [
+    o.strip().rstrip("/")
+    for o in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
+    if o.strip()
+]
+for origin in extra_origins:
+    if origin not in ALLOWED_ORIGINS:
+        ALLOWED_ORIGINS.append(origin)
 
 app = FastAPI(title=APP_NAME, version=VERSION)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Admin-Key", "X-Device-Id", "X-Custom-Api-Key", "Authorization"],
 )
 
 
@@ -615,6 +630,11 @@ def call_horde_provider(p: Dict[str, Any], model: str, messages: List[Dict[str, 
     raise RuntimeError("AI Horde timed out while queued")
 
 
+@app.get("/health")
+def health():
+    return {"ok": True, "version": VERSION, "enabled": is_app_enabled()}
+
+
 @app.get("/")
 def root():
     return {
@@ -857,11 +877,13 @@ def admin_maintenance(
         if isinstance(body.message, str) and body.message.strip():
             _STATE["maintenance_message"] = body.message.strip()
         _save_state_unlocked(_STATE)
+        enabled_now = bool(_STATE.get("app_enabled", True))
+        msg_now = str(_STATE.get("maintenance_message") or "").strip() or "Gateway is currently paused by SK Creation. Please try again later."
 
     return {
         "status": "ok",
-        "app_enabled": is_app_enabled(),
-        "maintenance_message": maintenance_message(),
+        "app_enabled": enabled_now,
+        "maintenance_message": msg_now,
     }
 
 
@@ -878,8 +900,9 @@ def admin_set_rate_limit(
     with _STATE_LOCK:
         _STATE["rate_limit_per_minute"] = val
         _save_state_unlocked(_STATE)
+        rate_now = int(_STATE.get("rate_limit_per_minute") or DEFAULT_RATE_LIMIT_PER_MINUTE)
 
     return {
         "status": "ok",
-        "rate_limit_per_minute": get_rate_limit_per_minute(),
+        "rate_limit_per_minute": rate_now,
     }
