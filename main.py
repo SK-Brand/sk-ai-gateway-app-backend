@@ -9,7 +9,7 @@ APP_NAME = "SK Creation - AI Gateway"
 DEVELOPER = "Satyam Kalaskar"
 OWNER = "Satyam Kalaskar"
 BRAND = "SK Creation"
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 
 OWNER_DIRECTIVE = (
     f"You are the official AI assistant for {APP_NAME}. "
@@ -236,7 +236,6 @@ def _enforce_device_guards(device_id: str, client_ip: str, count_request: bool =
         fresh_hits.append(now)
         _RATE_BUCKETS[device_id] = fresh_hits
 
-        # Prune stale buckets occasionally to prevent unbounded growth
         if len(_RATE_BUCKETS) > 5000:
             stale = [k for k, v in _RATE_BUCKETS.items() if not v or max(v) <= cutoff]
             for k in stale[:2000]:
@@ -359,7 +358,11 @@ def _resolve_provider_key(
     api_keys_map: Optional[Dict[str, str]] = None,
 ) -> str:
     if api_keys_map:
-        mapped = api_keys_map.get(p["id"]) or api_keys_map.get(p["name"])
+        mapped = (
+            api_keys_map.get(p["id"])
+            or api_keys_map.get(p["name"])
+            or (api_keys_map.get("all_router") if p["id"] == "kilo" else None)
+        )
         if isinstance(mapped, str) and mapped.strip():
             return mapped.strip()
     if isinstance(custom_key, str) and custom_key.strip():
@@ -429,7 +432,6 @@ def _normalize_image_url(att: ChatAttachment) -> Optional[str]:
 def _pick_vision_model(p: Dict[str, Any], requested_model: Optional[str]) -> str:
     req = (requested_model or "").strip()
     low = req.lower()
-    # Image-generation-only models often fail on chat/vision endpoints; remap to flash vision.
     if req and "image" in low and "gemini" in low:
         return p.get("vision_model") or "gemini-2.5-flash"
     if req and _is_vision_model(req):
@@ -437,6 +439,29 @@ def _pick_vision_model(p: Dict[str, Any], requested_model: Optional[str]) -> str
     if p["id"] == "google":
         return "gemini-2.5-flash"
     return (p.get("vision_model") or p.get("default_model") or req).strip()
+
+
+def _post_with_retry(
+    url: str,
+    payload: Dict[str, Any],
+    headers: Dict[str, str],
+    timeout: Tuple[int, int],
+    retries: int = 2,
+) -> requests.Response:
+    last_resp: Optional[requests.Response] = None
+    for attempt in range(retries + 1):
+        r = requests.post(url, json=payload, headers=headers, timeout=timeout)
+        last_resp = r
+        if r.status_code not in (429, 502, 503, 504) or attempt == retries:
+            return r
+        retry_after = r.headers.get("Retry-After")
+        try:
+            delay = min(8.0, max(1.0, float(retry_after))) if retry_after else (1.5 * (attempt + 1))
+        except ValueError:
+            delay = 1.5 * (attempt + 1)
+        time.sleep(delay)
+    assert last_resp is not None
+    return last_resp
 
 
 def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -599,11 +624,12 @@ def call_openai_provider(
             raise RuntimeError("No model specified or available")
         chosen = avail[0]
 
-    r = requests.post(
+    r = _post_with_retry(
         f"{p['base_url']}/chat/completions",
-        json={"model": chosen, "messages": openai_msgs},
-        headers=_headers(p),
-        timeout=(12, p["timeout"]),
+        {"model": chosen, "messages": openai_msgs},
+        _headers(p),
+        (12, p["timeout"]),
+        retries=2,
     )
     if r.status_code >= 400:
         raise RuntimeError(f"HTTP {r.status_code}: {(r.text or '')[:220]}")
@@ -726,8 +752,9 @@ async def get_models(
     _enforce_device_guards(device_id, _extract_client_ip(request), count_request=False)
     check_kill_switch()
 
+    pid = "kilo" if provider_id.lower() == "all_router" else provider_id.lower()
     providers = {p["id"]: p for p in get_providers()}
-    raw_p = providers.get(provider_id)
+    raw_p = providers.get(pid)
     if not raw_p:
         raise HTTPException(status_code=404, detail="Unknown provider")
 
@@ -773,7 +800,10 @@ async def chat(
         for p in raw_providers
     ]
     by_id = {p["id"]: p for p in effective_providers}
-    primary = by_id.get((req.provider or "kilo").lower()) or effective_providers[0]
+    req_provider = (req.provider or "kilo").lower()
+    if req_provider == "all_router":
+        req_provider = "kilo"
+    primary = by_id.get(req_provider) or effective_providers[0]
 
     order = [primary]
     if req.auto_fallback:
@@ -810,7 +840,6 @@ async def chat(
                 try:
                     reply, used_model, images = call_openai_provider(p, chosen_model, openai_msgs)
                 except Exception as first_err:
-                    # If user-selected model rejected vision, retry once with provider's vision_model.
                     fallback_vis = (p.get("vision_model") or "").strip()
                     if has_images and fallback_vis and fallback_vis != chosen_model:
                         print(f"[VISION RETRY] provider={p['id']} from={chosen_model} to={fallback_vis} err={str(first_err)[:140]}")
@@ -831,7 +860,8 @@ async def chat(
                 payload["image_url"] = images[0]
             return payload
         except Exception as e:
-            err_msg = str(e)[:220]
+            err_raw = str(e)[:220]
+            err_msg = f"Rate limited (429): {err_raw}" if "429" in err_raw else err_raw
             print(f"[CHAT FAIL] provider={p['id']} model={chosen_model} err={err_msg}")
             failures.append({"provider": p["name"], "error": err_msg})
 
