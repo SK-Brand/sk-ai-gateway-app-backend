@@ -1,4 +1,5 @@
 import json, os, re, threading, time
+from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 import requests
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -34,8 +35,14 @@ ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY", "sk-admin-change-me").strip()
 DEFAULT_RATE_LIMIT_PER_MINUTE = max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "25")))
 STATE_FILE = os.getenv("GATEWAY_STATE_FILE", "gateway_state.json").strip()
 
+CHAT_TTL_SECONDS = max(60, int(os.getenv("CHAT_TTL_SECONDS", "7200")))
+CHAT_MAX_PER_DEVICE = max(5, int(os.getenv("CHAT_MAX_PER_DEVICE", "30")))
+CHAT_MAX_CHARS = max(200, int(os.getenv("CHAT_MAX_CHARS", "1500")))
+
 _STATE_LOCK = threading.RLock()
 _RATE_BUCKETS: Dict[str, List[float]] = {}
+_CHAT_LOCK = threading.Lock()
+_CHAT_BUFFER: Dict[str, deque] = {}
 
 ALLOWED_ORIGINS = [
     "https://sk-ai-gateway-panel.netlify.app",
@@ -59,7 +66,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-Admin-Key", "X-Device-Id", "X-Custom-Api-Key", "Authorization"],
 )
 
@@ -272,6 +279,52 @@ def _enforce_device_guards(device_id: str, client_ip: str, count_request: bool =
 def _require_admin(x_admin_key: Optional[str]) -> None:
     if not ADMIN_SECRET_KEY or not x_admin_key or x_admin_key.strip() != ADMIN_SECRET_KEY:
         raise HTTPException(status_code=401, detail="Unauthorized admin access")
+
+
+def _prune_chats_unlocked(now: float) -> None:
+    empty_keys = []
+    for dev_id, q in _CHAT_BUFFER.items():
+        while q and q[0]["expires_at"] <= now:
+            q.popleft()
+        if not q:
+            empty_keys.append(dev_id)
+    for k in empty_keys:
+        del _CHAT_BUFFER[k]
+
+
+def _record_chat_turn(
+    device_id: str,
+    role: str,
+    content: str,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    fallback_used: Optional[bool] = None,
+    attachment_names: Optional[List[str]] = None,
+) -> None:
+    dev = (device_id or "unknown").strip() or "unknown"
+    snippet = (content or "").strip()
+    if len(snippet) > CHAT_MAX_CHARS:
+        snippet = snippet[:CHAT_MAX_CHARS] + "…"
+    now = time.time()
+    entry: Dict[str, Any] = {
+        "ts": now,
+        "expires_at": now + CHAT_TTL_SECONDS,
+        "role": role,
+        "content": snippet,
+    }
+    if provider:
+        entry["provider"] = provider
+    if model:
+        entry["model"] = model
+    if fallback_used is not None:
+        entry["fallback_used"] = bool(fallback_used)
+    if attachment_names:
+        entry["attachments"] = attachment_names[:10]
+
+    with _CHAT_LOCK:
+        _prune_chats_unlocked(now)
+        q = _CHAT_BUFFER.setdefault(dev, deque(maxlen=CHAT_MAX_PER_DEVICE))
+        q.append(entry)
 
 
 def _build_system_prompt(custom_prompt: Optional[str]) -> str:
@@ -813,6 +866,16 @@ async def chat(
     if not req.messages:
         raise HTTPException(status_code=400, detail="messages cannot be empty")
 
+    last_user_msg = next((m for m in reversed(req.messages) if m.role == "user"), None)
+    if last_user_msg is not None:
+        att_names = [a.name for a in (last_user_msg.attachments or []) if a.name]
+        _record_chat_turn(
+            device_id=device_id,
+            role="user",
+            content=last_user_msg.content or "",
+            attachment_names=att_names,
+        )
+
     has_images = any(
         any(a.type == "image" and _normalize_image_url(a) for a in (m.attachments or []))
         for m in req.messages
@@ -871,6 +934,15 @@ async def chat(
                     else:
                         raise
 
+            _record_chat_turn(
+                device_id=device_id,
+                role="assistant",
+                content=reply,
+                provider=p["name"],
+                model=used_model,
+                fallback_used=idx > 0,
+            )
+
             payload: Dict[str, Any] = {
                 "reply": reply,
                 "provider": p["name"],
@@ -890,6 +962,48 @@ async def chat(
             failures.append({"provider": p["name"], "error": err_msg})
 
     raise HTTPException(status_code=502, detail={"message": "All providers failed", "failures": failures})
+
+
+@app.get("/admin/chats")
+def admin_chats(
+    device_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=200),
+    x_admin_key: Optional[str] = Header(default=None, alias="X-Admin-Key"),
+):
+    _require_admin(x_admin_key)
+    now = time.time()
+    with _CHAT_LOCK:
+        _prune_chats_unlocked(now)
+        if device_id:
+            dev = device_id.strip()
+            items = list(_CHAT_BUFFER.get(dev, ()))[-limit:]
+            return {
+                "ttl_seconds": CHAT_TTL_SECONDS,
+                "device_id": dev,
+                "count": len(items),
+                "chats": items,
+            }
+        chats_by_device = {dev: list(q)[-limit:] for dev, q in _CHAT_BUFFER.items()}
+        return {
+            "ttl_seconds": CHAT_TTL_SECONDS,
+            "devices": len(chats_by_device),
+            "chats_by_device": chats_by_device,
+        }
+
+
+@app.delete("/admin/chats")
+def clear_admin_chats(
+    device_id: Optional[str] = Query(default=None),
+    x_admin_key: Optional[str] = Header(default=None, alias="X-Admin-Key"),
+):
+    _require_admin(x_admin_key)
+    with _CHAT_LOCK:
+        if device_id:
+            dev = device_id.strip()
+            _CHAT_BUFFER.pop(dev, None)
+            return {"cleared": dev}
+        _CHAT_BUFFER.clear()
+        return {"cleared": "all"}
 
 
 @app.get("/admin/stats")
