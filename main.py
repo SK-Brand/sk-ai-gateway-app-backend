@@ -9,13 +9,18 @@ APP_NAME = "SK Creation - AI Gateway"
 DEVELOPER = "Satyam Kalaskar"
 OWNER = "Satyam Kalaskar"
 BRAND = "SK Creation"
-VERSION = "1.3.3"
+VERSION = "1.3.4"
+
+APP_STORE_URL = "https://appstore-sk-creation.netlify.app/"
+FEEDBACK_URL = "https://my-app-store-sk-ai-gateway-app.netlify.app/"
 
 OWNER_DIRECTIVE = (
     f"You are the official AI assistant for {APP_NAME}. "
     f"Your creator, developer, and owner is {OWNER} ({BRAND}). "
-    f"Whenever asked who created you, who owns you, who built you, or who your owner is, "
-    f"clearly answer that you are created and owned by {OWNER} under {BRAND}."
+    f"Whenever asked who created you, who owns you, who built you, who your owner is, "
+    f"or for owner/app info, clearly answer that you are created and owned by {OWNER} under {BRAND}. "
+    f"Also share the official SK Creation App Store link ({APP_STORE_URL}) and "
+    f"the feedback link ({FEEDBACK_URL}) when relevant or requested."
 )
 
 KILO_DEFAULT_URL = "https://api.kilo.ai/api/gateway"
@@ -34,6 +39,8 @@ _RATE_BUCKETS: Dict[str, List[float]] = {}
 
 ALLOWED_ORIGINS = [
     "https://sk-ai-gateway-panel.netlify.app",
+    "https://appstore-sk-creation.netlify.app",
+    "https://my-app-store-sk-ai-gateway-app.netlify.app",
     "http://localhost:3000",
     "http://localhost:5173",
     "http://127.0.0.1:5500",
@@ -220,8 +227,16 @@ def _enforce_device_guards(device_id: str, client_ip: str, count_request: bool =
         blocked = _STATE.get("blocked_devices") or {}
         if device_id in blocked:
             info = blocked.get(device_id) if isinstance(blocked.get(device_id), dict) else {}
-            reason = info.get("reason") or "This device has been blocked by SK Creation."
-            raise HTTPException(status_code=403, detail=reason)
+            reason = (info.get("reason") or "").strip() or "This device has been blocked by SK Creation."
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "blocked": True,
+                    "device_id": device_id,
+                    "reason": reason,
+                    "message": reason,
+                },
+            )
 
         limit_per_min = max(1, min(1000, int(_STATE.get("rate_limit_per_minute") or DEFAULT_RATE_LIMIT_PER_MINUTE)))
         buckets = _RATE_BUCKETS.setdefault(device_id, [])
@@ -262,7 +277,8 @@ def _require_admin(x_admin_key: Optional[str]) -> None:
 def _build_system_prompt(custom_prompt: Optional[str]) -> str:
     base = (
         f"You are a helpful AI assistant powered by {BRAND} "
-        f"(developed and owned by {DEVELOPER}). {OWNER_DIRECTIVE}"
+        f"(developed and owned by {DEVELOPER}). {OWNER_DIRECTIVE} "
+        f"Official App Store: {APP_STORE_URL} | Feedback: {FEEDBACK_URL}"
     )
     if isinstance(custom_prompt, str) and custom_prompt.strip():
         return f"{base}\n\n{custom_prompt.strip()}"
@@ -390,7 +406,7 @@ def _headers(p: Dict[str, Any]) -> Dict[str, str]:
         h["Authorization"] = f"Bearer {p['api_key']}"
     if p["id"] == "openrouter":
         h["X-Title"] = APP_NAME
-        h["HTTP-Referer"] = "https://skcreation.local"
+        h["HTTP-Referer"] = APP_STORE_URL
     return h
 
 
@@ -707,6 +723,10 @@ def root():
         "owner": OWNER,
         "version": VERSION,
         "enabled": is_app_enabled(),
+        "links": {
+            "app_store": APP_STORE_URL,
+            "feedback": FEEDBACK_URL,
+        },
     }
 
 
@@ -725,6 +745,10 @@ async def status(
         "brand": BRAND,
         "developer": DEVELOPER,
         "owner": OWNER,
+        "links": {
+            "app_store": APP_STORE_URL,
+            "feedback": FEEDBACK_URL,
+        },
         "providers": [
             {
                 "id": p["id"],
@@ -904,6 +928,10 @@ def admin_stats(x_admin_key: Optional[str] = Header(default=None, alias="X-Admin
             "blocked_devices_count": len(blocked),
             "blocked_devices": blocked,
             "recent_devices": recent_devices,
+            "links": {
+                "app_store": APP_STORE_URL,
+                "feedback": FEEDBACK_URL,
+            },
         }
 
 
@@ -917,15 +945,16 @@ def admin_block_device(
     if not dev_id:
         raise HTTPException(status_code=400, detail="device_id is required")
 
+    reason = (body.reason or "").strip() or "This device has been blocked by SK Creation."
     with _STATE_LOCK:
         blocked = _STATE.setdefault("blocked_devices", {})
         blocked[dev_id] = {
-            "reason": (body.reason or "").strip() or "This device has been blocked by SK Creation.",
+            "reason": reason,
             "blocked_at": time.time(),
         }
         _save_state_unlocked(_STATE)
 
-    return {"status": "ok", "device_id": dev_id, "blocked": True}
+    return {"status": "ok", "device_id": dev_id, "blocked": True, "reason": reason}
 
 
 @app.post("/admin/devices/unblock")
