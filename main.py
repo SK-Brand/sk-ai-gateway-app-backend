@@ -20,7 +20,7 @@ OWNER_DIRECTIVE = (
     f"Your creator, developer, and owner is {OWNER} ({BRAND}). "
     f"Whenever asked who created you, who owns you, who built you, who your owner is, "
     f"or for owner/app info, clearly answer that you are created and owned by {OWNER} under {BRAND}. "
-    f"Also share the official SK Creation App Store link ({APP_STORE_URL}) and "
+    f"when ask about brand or owner official SK Creation App Store link ({APP_STORE_URL}) and "
     f"the feedback link ({FEEDBACK_URL}) when relevant or requested."
 )
 
@@ -36,6 +36,7 @@ PERMANENTLY_UNAVAILABLE_MODELS: Dict[str, str] = {
     "google/lyria-3-clip-preview": "Audio-only model; not supported for chat.",
     "google/lyria-3-pro-preview": "Audio-only model; not supported for chat.",
     "google/lyria-4": "Audio-only model; not supported for chat.",
+    "google/gemini-2.5-flash:free": "Marked permanently unavailable on router.",
 }
 
 
@@ -366,8 +367,8 @@ def get_providers() -> List[Dict[str, Any]]:
             "kind": "openai",
             "base_url": os.getenv("KILO_BASE_URL", KILO_DEFAULT_URL).rstrip("/"),
             "api_key": os.getenv("KILO_API_KEY", "").strip(),
-            "default_model": os.getenv("KILO_MODEL", "google/gemini-2.5-flash:free").strip(),
-            "vision_model": os.getenv("KILO_VISION_MODEL", "google/gemini-2.5-flash:free").strip(),
+            "default_model": os.getenv("KILO_MODEL", "").strip(),
+            "vision_model": os.getenv("KILO_VISION_MODEL", "").strip(),
             "timeout": int(os.getenv("KILO_TIMEOUT", "90")),
             "requires_key": False,
             "slow": False,
@@ -524,12 +525,19 @@ def _pick_vision_model(p: Dict[str, Any], requested_model: Optional[str]) -> str
         req = ""
     low = req.lower()
     if req and "image" in low and "gemini" in low:
-        return p.get("vision_model") or "gemini-2.5-flash"
+        vis = (p.get("vision_model") or "").strip()
+        return vis if (vis and not _blocked_reason(vis)) else "gemini-2.5-flash"
     if req and _is_vision_model(req):
         return req
     if p["id"] == "google":
         return "gemini-2.5-flash"
-    return (p.get("vision_model") or p.get("default_model") or req).strip()
+    vis = (p.get("vision_model") or "").strip()
+    if vis and not _blocked_reason(vis):
+        return vis
+    dm = (p.get("default_model") or "").strip()
+    if dm and not _blocked_reason(dm):
+        return dm
+    return req
 
 
 def _post_with_retry(
