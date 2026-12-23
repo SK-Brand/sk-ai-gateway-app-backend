@@ -10,7 +10,7 @@ APP_NAME = "SK Creation - AI Gateway"
 DEVELOPER = "Satyam Kalaskar"
 OWNER = "Satyam Kalaskar"
 BRAND = "SK Creation"
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 
 APP_STORE_URL = "https://appstore-sk-creation.netlify.app/"
 FEEDBACK_URL = "https://my-app-store-sk-ai-gateway-app.netlify.app/"
@@ -31,12 +31,30 @@ OPENROUTER_DEFAULT_URL = "https://openrouter.ai/api/v1"
 GOOGLE_OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 NVIDIA_DEFAULT_URL = "https://integrate.api.nvidia.com/v1"
 
+GOOGLE_DEFAULT_MODEL = "gemini-3-flash-preview"
+
 PERMANENTLY_UNAVAILABLE_MODELS: Dict[str, str] = {
     "nvidia/nemotron-3-super-free": "Model is permanently unavailable for chat.",
     "google/lyria-3-clip-preview": "Audio-only model; not supported for chat.",
     "google/lyria-3-pro-preview": "Audio-only model; not supported for chat.",
     "google/lyria-4": "Audio-only model; not supported for chat.",
     "google/gemini-2.5-flash:free": "Marked permanently unavailable on router.",
+    "gemini-2.5-flash-lite": "Marked permanently unavailable.",
+    "gemini-2.5-flash-native-audio-latest": "Audio model; not supported here.",
+    "gemini-2.5-flash-native-audio-preview-09-2025": "Audio preview; not supported here.",
+    "gemini-2.5-flash-native-audio-preview-12-2025": "Audio preview; not supported here.",
+    "gemini-2.5-flash-preview-tts": "TTS model; not supported for chat.",
+    "gemini-2.5-pro": "Marked permanently unavailable.",
+    "gemini-2.5-pro-preview-tts": "TTS model; not supported for chat.",
+    "gemini-2.5-computer-use-preview-10-2025": "Preview model; not supported here.",
+    "gemini-2.5-flash": "Marked permanently unavailable.",
+    "gemini-2.5-flash-image": "Image model; not supported for chat.",
+    "antigravity-preview-05-2026": "Preview model; not supported here.",
+    "antigravity-preview-09-2026": "Preview model; not supported here.",
+    "antigravity-preview-latest": "Preview model; not supported here.",
+    "aqa": "Deprecated/unavailable model.",
+    "deep-research-max-preview-04-2026": "Unavailable preview model.",
+    "deep-research-preview-04-2026": "Unavailable preview model.",
 }
 
 
@@ -46,9 +64,11 @@ def _blocked_reason(model_id: Optional[str]) -> Optional[str]:
         return None
     if mid in PERMANENTLY_UNAVAILABLE_MODELS:
         return PERMANENTLY_UNAVAILABLE_MODELS[mid]
-    for blocked_id, reason in PERMANENTLY_UNAVAILABLE_MODELS.items():
-        if mid.endswith(f"/{blocked_id.split('/')[-1]}") and "lyria" in mid:
-            return reason
+    short = mid.split("/")[-1]
+    if short in PERMANENTLY_UNAVAILABLE_MODELS:
+        return PERMANENTLY_UNAVAILABLE_MODELS[short]
+    if "lyria" in mid:
+        return "Audio-only model; not supported for chat."
     return None
 
 
@@ -360,6 +380,7 @@ def _build_system_prompt(custom_prompt: Optional[str]) -> str:
 
 
 def get_providers() -> List[Dict[str, Any]]:
+    google_model = os.getenv("GOOGLE_MODEL", GOOGLE_DEFAULT_MODEL).strip() or GOOGLE_DEFAULT_MODEL
     return [
         {
             "id": "kilo",
@@ -368,11 +389,10 @@ def get_providers() -> List[Dict[str, Any]]:
             "base_url": os.getenv("KILO_BASE_URL", KILO_DEFAULT_URL).rstrip("/"),
             "api_key": os.getenv("KILO_API_KEY", "").strip(),
             "default_model": os.getenv("KILO_MODEL", "").strip(),
-            "vision_model": os.getenv("KILO_VISION_MODEL", "").strip(),
             "timeout": int(os.getenv("KILO_TIMEOUT", "90")),
             "requires_key": False,
             "slow": False,
-            "supports_vision": True,
+            "supports_vision": False,
         },
         {
             "id": "ovh",
@@ -380,12 +400,11 @@ def get_providers() -> List[Dict[str, Any]]:
             "kind": "openai",
             "base_url": os.getenv("OVH_BASE_URL", OVH_DEFAULT_URL).rstrip("/"),
             "api_key": os.getenv("OVH_API_KEY", "").strip(),
-            "default_model": os.getenv("OVH_MODEL", "Meta-Llama-3_3-70B-Instruct").strip(),
-            "vision_model": os.getenv("OVH_VISION_MODEL", "Qwen2.5-VL-72B-Instruct").strip(),
+            "default_model": os.getenv("OVH_MODEL", "").strip(),
             "timeout": int(os.getenv("OVH_TIMEOUT", "90")),
             "requires_key": False,
             "slow": False,
-            "supports_vision": True,
+            "supports_vision": False,
         },
         {
             "id": "openrouter",
@@ -393,12 +412,11 @@ def get_providers() -> List[Dict[str, Any]]:
             "kind": "openai",
             "base_url": os.getenv("OPENROUTER_BASE_URL", OPENROUTER_DEFAULT_URL).rstrip("/"),
             "api_key": os.getenv("OPENROUTER_API_KEY", "").strip(),
-            "default_model": os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip(),
-            "vision_model": os.getenv("OPENROUTER_VISION_MODEL", "google/gemini-2.5-flash").strip(),
+            "default_model": os.getenv("OPENROUTER_MODEL", "").strip(),
             "timeout": int(os.getenv("OPENROUTER_TIMEOUT", "90")),
             "requires_key": True,
             "slow": False,
-            "supports_vision": True,
+            "supports_vision": False,
         },
         {
             "id": "google",
@@ -406,8 +424,7 @@ def get_providers() -> List[Dict[str, Any]]:
             "kind": "openai",
             "base_url": os.getenv("GOOGLE_BASE_URL", GOOGLE_OPENAI_URL).rstrip("/"),
             "api_key": (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip(),
-            "default_model": os.getenv("GOOGLE_MODEL", "gemini-2.5-flash").strip(),
-            "vision_model": os.getenv("GOOGLE_VISION_MODEL", "gemini-2.5-flash").strip(),
+            "default_model": google_model,
             "timeout": int(os.getenv("GOOGLE_TIMEOUT", "90")),
             "requires_key": True,
             "slow": False,
@@ -420,11 +437,10 @@ def get_providers() -> List[Dict[str, Any]]:
             "base_url": os.getenv("NVIDIA_BASE_URL", NVIDIA_DEFAULT_URL).rstrip("/"),
             "api_key": os.getenv("NVIDIA_API_KEY", "").strip(),
             "default_model": os.getenv("NVIDIA_MODEL", "meta/llama-3.1-8b-instruct").strip(),
-            "vision_model": os.getenv("NVIDIA_VISION_MODEL", "meta/llama-3.2-11b-vision-instruct").strip(),
             "timeout": int(os.getenv("NVIDIA_TIMEOUT", "90")),
             "requires_key": True,
             "slow": False,
-            "supports_vision": True,
+            "supports_vision": False,
         },
         {
             "id": "horde",
@@ -433,7 +449,6 @@ def get_providers() -> List[Dict[str, Any]]:
             "base_url": os.getenv("HORDE_BASE_URL", HORDE_DEFAULT_URL).rstrip("/"),
             "api_key": (os.getenv("HORDE_API_KEY") or "0000000000").strip(),
             "default_model": os.getenv("HORDE_MODEL", "").strip(),
-            "vision_model": "",
             "timeout": int(os.getenv("HORDE_TIMEOUT", "180")),
             "requires_key": False,
             "slow": True,
@@ -496,17 +511,6 @@ def _is_free_model(item: Dict[str, Any]) -> bool:
     return mid.endswith(":free") or "free" in mid
 
 
-def _is_vision_model(model_id: str) -> bool:
-    low = model_id.lower()
-    hints = (
-        "vision", "gemini", "gpt-4o", "gpt-4-turbo", "claude-3", "claude-4",
-        "qwen2-vl", "qwen2.5-vl", "qwen-vl", "llama-3.2-11b-vision",
-        "llama-3.2-90b-vision", "llama-4", "pixtral", "llava", "neva",
-        "gemma-3", "internvl", "minicpm-v", "vl",
-    )
-    return any(h in low for h in hints)
-
-
 def _normalize_image_url(att: ChatAttachment) -> Optional[str]:
     raw = (att.data_url or "").strip()
     if not raw:
@@ -517,27 +521,6 @@ def _normalize_image_url(att: ChatAttachment) -> Optional[str]:
     if not mime.startswith("image/"):
         mime = "image/jpeg"
     return f"data:{mime};base64,{raw}"
-
-
-def _pick_vision_model(p: Dict[str, Any], requested_model: Optional[str]) -> str:
-    req = (requested_model or "").strip()
-    if _blocked_reason(req):
-        req = ""
-    low = req.lower()
-    if req and "image" in low and "gemini" in low:
-        vis = (p.get("vision_model") or "").strip()
-        return vis if (vis and not _blocked_reason(vis)) else "gemini-2.5-flash"
-    if req and _is_vision_model(req):
-        return req
-    if p["id"] == "google":
-        return "gemini-2.5-flash"
-    vis = (p.get("vision_model") or "").strip()
-    if vis and not _blocked_reason(vis):
-        return vis
-    dm = (p.get("default_model") or "").strip()
-    if dm and not _blocked_reason(dm):
-        return dm
-    return req
 
 
 def _post_with_retry(
@@ -582,18 +565,9 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
             if not name or name in seen:
                 continue
             seen.add(name)
-            cnt = int(m.get("count") or 0)
-            reason = _blocked_reason(name)
-            if reason:
-                detailed.append({
-                    "id": name,
-                    "available": False,
-                    "permanent_unavailable": True,
-                    "reason": reason,
-                    "vision": False,
-                    "status": "Unavailable",
-                })
+            if _blocked_reason(name):
                 continue
+            cnt = int(m.get("count") or 0)
             detailed.append({
                 "id": name,
                 "available": cnt > 0,
@@ -606,19 +580,9 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     if p["requires_key"] and not has_key:
         dm = p.get("default_model") or ""
-        if not dm:
+        if not dm or _blocked_reason(dm):
             return []
-        reason = _blocked_reason(dm)
-        if reason:
-            return [{
-                "id": dm,
-                "available": False,
-                "permanent_unavailable": True,
-                "reason": reason,
-                "vision": _is_vision_model(dm),
-                "status": "Unavailable",
-            }]
-        return [{"id": dm, "available": False, "vision": _is_vision_model(dm), "status": "API Key Required"}]
+        return [{"id": dm, "available": False, "vision": p["id"] == "google", "status": "API Key Required"}]
 
     r = requests.get(f"{base}/models", headers=_headers(p), timeout=(10, 25))
     r.raise_for_status()
@@ -630,62 +594,26 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
         for item in raw:
             if isinstance(item, dict):
                 mid = str(item.get("id") or item.get("name") or "").removeprefix("models/").strip()
-                if not mid or mid in seen:
+                if not mid or mid in seen or _blocked_reason(mid):
                     continue
                 is_free = _is_free_model(item)
-                reason = _blocked_reason(mid)
-                if p["id"] == "kilo" and not has_key and not is_free and not reason:
+                if p["id"] == "kilo" and not has_key and not is_free:
                     continue
                 seen.add(mid)
-                vis = _is_vision_model(mid)
-                if reason:
-                    out.append({
-                        "id": mid,
-                        "available": False,
-                        "permanent_unavailable": True,
-                        "reason": reason,
-                        "vision": vis,
-                        "status": "Unavailable",
-                        "_free": False,
-                    })
-                else:
-                    tags = [t for t in (("Vision" if vis else ""), ("Free" if is_free else ""), "Available") if t]
-                    out.append({"id": mid, "available": True, "vision": vis, "status": " • ".join(tags), "_free": is_free})
+                vis = p["id"] == "google"
+                tags = [t for t in (("Vision" if vis else ""), ("Free" if is_free else ""), "Available") if t]
+                out.append({"id": mid, "available": True, "vision": vis, "status": " • ".join(tags), "_free": is_free})
             elif isinstance(item, str) and item.strip():
                 mid = item.strip()
-                if mid in seen:
+                if mid in seen or _blocked_reason(mid):
                     continue
                 seen.add(mid)
                 is_free = _is_free_model({"id": mid})
-                vis = _is_vision_model(mid)
-                reason = _blocked_reason(mid)
-                if reason:
-                    out.append({
-                        "id": mid,
-                        "available": False,
-                        "permanent_unavailable": True,
-                        "reason": reason,
-                        "vision": vis,
-                        "status": "Unavailable",
-                        "_free": False,
-                    })
-                else:
-                    st = ("Vision • " if vis else "") + ("Free • Available" if is_free else "Available")
-                    out.append({"id": mid, "available": True, "vision": vis, "status": st, "_free": is_free})
+                vis = p["id"] == "google"
+                st = ("Vision • " if vis else "") + ("Free • Available" if is_free else "Available")
+                out.append({"id": mid, "available": True, "vision": vis, "status": st, "_free": is_free})
 
-    for blocked_id, reason in PERMANENTLY_UNAVAILABLE_MODELS.items():
-        if blocked_id not in seen and p["kind"] != "horde":
-            out.append({
-                "id": blocked_id,
-                "available": False,
-                "permanent_unavailable": True,
-                "reason": reason,
-                "vision": _is_vision_model(blocked_id),
-                "status": "Unavailable",
-                "_free": False,
-            })
-
-    out.sort(key=lambda x: (bool(x.get("permanent_unavailable")), not x.get("_free", False), x["id"].lower()))
+    out.sort(key=lambda x: (not x.get("_free", False), x["id"].lower()))
     trimmed = out[:100]
     for entry in trimmed:
         entry.pop("_free", None)
@@ -781,11 +709,7 @@ def call_openai_provider(
         raise RuntimeError(f"PERMANENT_UNAVAILABLE: {blocked}")
 
     if not chosen:
-        avail = [
-            m["id"]
-            for m in fetch_provider_models_detailed(p)
-            if m.get("available") and not m.get("permanent_unavailable")
-        ]
+        avail = [m["id"] for m in fetch_provider_models_detailed(p) if m.get("available")]
         if not avail:
             raise RuntimeError("No model specified or available")
         chosen = avail[0]
@@ -939,35 +863,21 @@ async def get_models(
     try:
         detailed_models = fetch_provider_models_detailed(p)
         dm = p.get("default_model") or ""
-        if dm and not any(m["id"] == dm for m in detailed_models):
-            reason = _blocked_reason(dm)
-            if reason:
-                detailed_models = [{
-                    "id": dm,
-                    "available": False,
-                    "permanent_unavailable": True,
-                    "reason": reason,
-                    "vision": _is_vision_model(dm),
-                    "status": "Unavailable",
-                }] + detailed_models
-            else:
-                is_avail = (not p["requires_key"]) or bool(p.get("api_key"))
-                vis = _is_vision_model(dm)
-                st = ("Vision • Available" if vis else "Available") if is_avail else "API Key Required"
-                detailed_models = [{"id": dm, "available": is_avail, "vision": vis, "status": st}] + detailed_models
+        if dm and not _blocked_reason(dm) and not any(m["id"] == dm for m in detailed_models):
+            is_avail = (not p["requires_key"]) or bool(p.get("api_key"))
+            vis = p["id"] == "google"
+            st = ("Vision • Available" if vis else "Available") if is_avail else "API Key Required"
+            detailed_models = [{"id": dm, "available": is_avail, "vision": vis, "status": st}] + detailed_models
         return {"provider": p["id"], "models": detailed_models}
     except Exception as e:
         dm = p.get("default_model") or ""
         fb = []
-        if dm:
-            reason = _blocked_reason(dm)
+        if dm and not _blocked_reason(dm):
             fb = [{
                 "id": dm,
                 "available": False,
-                "permanent_unavailable": bool(reason),
-                "reason": reason or "Check failed",
-                "vision": _is_vision_model(dm),
-                "status": "Unavailable" if reason else "Check Failed",
+                "vision": p["id"] == "google",
+                "status": "Check Failed",
             }]
         return {"provider": p["id"], "models": fb, "warning": str(e)[:200]}
 
@@ -1032,9 +942,9 @@ async def chat(
             for p in effective_providers
             if p["id"] != primary["id"]
             and ((not p["requires_key"]) or bool(p["api_key"]))
-            and (not has_images or p.get("supports_vision", False))
+            and (not has_images or p["id"] == "google")
         ]
-        others.sort(key=lambda p: ((p["id"] != "google") if has_images else False, p["slow"]))
+        others.sort(key=lambda p: (p["id"] != "google" if has_images else False, p["slow"]))
         order.extend(others)
 
     sys_text = _build_system_prompt(req.system_prompt)
@@ -1046,28 +956,19 @@ async def chat(
         if p["requires_key"] and not p["api_key"]:
             failures.append({"provider": p["name"], "error": "API key not configured"})
             continue
-        if has_images and not p.get("supports_vision", False):
-            failures.append({"provider": p["name"], "error": "Provider does not support image inputs"})
+        if has_images and p["id"] != "google":
+            failures.append({"provider": p["name"], "error": "Image analysis is only supported with Google AI Studio"})
             continue
 
-        raw_model = req.model if (idx == 0 and req.model) else p["default_model"]
-        if _blocked_reason(raw_model):
-            raw_model = p["vision_model"] if has_images else ""
-        chosen_model = _pick_vision_model(p, raw_model) if has_images else raw_model
+        chosen_model = (req.model if (idx == 0 and req.model) else p["default_model"]) or ""
+        if _blocked_reason(chosen_model):
+            chosen_model = p["default_model"]
 
         try:
             if p["kind"] == "horde":
                 reply, used_model, images = call_horde_provider(p, chosen_model, plain_msgs)
             else:
-                try:
-                    reply, used_model, images = call_openai_provider(p, chosen_model, openai_msgs)
-                except Exception as first_err:
-                    fallback_vis = (p.get("vision_model") or "").strip()
-                    if has_images and fallback_vis and fallback_vis != chosen_model and not _blocked_reason(fallback_vis):
-                        print(f"[VISION RETRY] provider={p['id']} from={chosen_model} to={fallback_vis} err={str(first_err)[:140]}")
-                        reply, used_model, images = call_openai_provider(p, fallback_vis, openai_msgs)
-                    else:
-                        raise
+                reply, used_model, images = call_openai_provider(p, chosen_model, openai_msgs)
 
             _record_chat_turn(
                 device_id=device_id,
