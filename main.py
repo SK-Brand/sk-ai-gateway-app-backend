@@ -1,5 +1,4 @@
 import json, os, re, threading, time
-from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 import requests
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -20,7 +19,7 @@ OWNER_DIRECTIVE = (
     f"Your creator, developer, and owner is {OWNER} ({BRAND}). "
     f"Whenever asked who created you, who owns you, who built you, who your owner is, "
     f"or for owner/app info, clearly answer that you are created and owned by {OWNER} under {BRAND}. "
-    f"when ask about brand or owner official SK Creation App Store link ({APP_STORE_URL}) and "
+    f"Also share the official SK Creation App Store link ({APP_STORE_URL}) and "
     f"the feedback link ({FEEDBACK_URL}) when relevant or requested."
 )
 
@@ -31,39 +30,12 @@ OPENROUTER_DEFAULT_URL = "https://openrouter.ai/api/v1"
 GOOGLE_OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 NVIDIA_DEFAULT_URL = "https://integrate.api.nvidia.com/v1"
 
-PERMANENTLY_UNAVAILABLE_MODELS: Dict[str, str] = {
-    "nvidia/nemotron-3-super-free": "Model is permanently unavailable for chat.",
-    "google/lyria-3-clip-preview": "Audio-only model; not supported for chat.",
-    "google/lyria-3-pro-preview": "Audio-only model; not supported for chat.",
-    "google/lyria-4": "Audio-only model; not supported for chat.",
-    "google/gemini-2.5-flash:free": "Marked permanently unavailable on router.",
-}
-
-
-def _blocked_reason(model_id: Optional[str]) -> Optional[str]:
-    mid = (model_id or "").removeprefix("models/").strip().lower()
-    if not mid:
-        return None
-    if mid in PERMANENTLY_UNAVAILABLE_MODELS:
-        return PERMANENTLY_UNAVAILABLE_MODELS[mid]
-    for blocked_id, reason in PERMANENTLY_UNAVAILABLE_MODELS.items():
-        if mid.endswith(f"/{blocked_id.split('/')[-1]}") and "lyria" in mid:
-            return reason
-    return None
-
-
 ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY", "sk-admin-change-me").strip()
 DEFAULT_RATE_LIMIT_PER_MINUTE = max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "25")))
 STATE_FILE = os.getenv("GATEWAY_STATE_FILE", "gateway_state.json").strip()
 
-CHAT_TTL_SECONDS = max(60, int(os.getenv("CHAT_TTL_SECONDS", "7200")))
-CHAT_MAX_PER_DEVICE = max(5, int(os.getenv("CHAT_MAX_PER_DEVICE", "30")))
-CHAT_MAX_CHARS = max(200, int(os.getenv("CHAT_MAX_CHARS", "1500")))
-
 _STATE_LOCK = threading.RLock()
 _RATE_BUCKETS: Dict[str, List[float]] = {}
-_CHAT_LOCK = threading.Lock()
-_CHAT_BUFFER: Dict[str, deque] = {}
 
 ALLOWED_ORIGINS = [
     "https://sk-ai-gateway-panel.netlify.app",
@@ -87,7 +59,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "X-Admin-Key", "X-Device-Id", "X-Custom-Api-Key", "Authorization"],
 )
 
@@ -302,52 +274,6 @@ def _require_admin(x_admin_key: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="Unauthorized admin access")
 
 
-def _prune_chats_unlocked(now: float) -> None:
-    empty_keys = []
-    for dev_id, q in _CHAT_BUFFER.items():
-        while q and q[0]["expires_at"] <= now:
-            q.popleft()
-        if not q:
-            empty_keys.append(dev_id)
-    for k in empty_keys:
-        del _CHAT_BUFFER[k]
-
-
-def _record_chat_turn(
-    device_id: str,
-    role: str,
-    content: str,
-    provider: Optional[str] = None,
-    model: Optional[str] = None,
-    fallback_used: Optional[bool] = None,
-    attachment_names: Optional[List[str]] = None,
-) -> None:
-    dev = (device_id or "unknown").strip() or "unknown"
-    snippet = (content or "").strip()
-    if len(snippet) > CHAT_MAX_CHARS:
-        snippet = snippet[:CHAT_MAX_CHARS] + "…"
-    now = time.time()
-    entry: Dict[str, Any] = {
-        "ts": now,
-        "expires_at": now + CHAT_TTL_SECONDS,
-        "role": role,
-        "content": snippet,
-    }
-    if provider:
-        entry["provider"] = provider
-    if model:
-        entry["model"] = model
-    if fallback_used is not None:
-        entry["fallback_used"] = bool(fallback_used)
-    if attachment_names:
-        entry["attachments"] = attachment_names[:10]
-
-    with _CHAT_LOCK:
-        _prune_chats_unlocked(now)
-        q = _CHAT_BUFFER.setdefault(dev, deque(maxlen=CHAT_MAX_PER_DEVICE))
-        q.append(entry)
-
-
 def _build_system_prompt(custom_prompt: Optional[str]) -> str:
     base = (
         f"You are a helpful AI assistant powered by {BRAND} "
@@ -367,8 +293,8 @@ def get_providers() -> List[Dict[str, Any]]:
             "kind": "openai",
             "base_url": os.getenv("KILO_BASE_URL", KILO_DEFAULT_URL).rstrip("/"),
             "api_key": os.getenv("KILO_API_KEY", "").strip(),
-            "default_model": os.getenv("KILO_MODEL", "").strip(),
-            "vision_model": os.getenv("KILO_VISION_MODEL", "").strip(),
+            "default_model": os.getenv("KILO_MODEL", "nvidia/nemotron-3-super-free").strip(),
+            "vision_model": os.getenv("KILO_VISION_MODEL", "google/gemini-2.5-flash:free").strip(),
             "timeout": int(os.getenv("KILO_TIMEOUT", "90")),
             "requires_key": False,
             "slow": False,
@@ -521,23 +447,14 @@ def _normalize_image_url(att: ChatAttachment) -> Optional[str]:
 
 def _pick_vision_model(p: Dict[str, Any], requested_model: Optional[str]) -> str:
     req = (requested_model or "").strip()
-    if _blocked_reason(req):
-        req = ""
     low = req.lower()
     if req and "image" in low and "gemini" in low:
-        vis = (p.get("vision_model") or "").strip()
-        return vis if (vis and not _blocked_reason(vis)) else "gemini-2.5-flash"
+        return p.get("vision_model") or "gemini-2.5-flash"
     if req and _is_vision_model(req):
         return req
     if p["id"] == "google":
         return "gemini-2.5-flash"
-    vis = (p.get("vision_model") or "").strip()
-    if vis and not _blocked_reason(vis):
-        return vis
-    dm = (p.get("default_model") or "").strip()
-    if dm and not _blocked_reason(dm):
-        return dm
-    return req
+    return (p.get("vision_model") or p.get("default_model") or req).strip()
 
 
 def _post_with_retry(
@@ -583,17 +500,6 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
                 continue
             seen.add(name)
             cnt = int(m.get("count") or 0)
-            reason = _blocked_reason(name)
-            if reason:
-                detailed.append({
-                    "id": name,
-                    "available": False,
-                    "permanent_unavailable": True,
-                    "reason": reason,
-                    "vision": False,
-                    "status": "Unavailable",
-                })
-                continue
             detailed.append({
                 "id": name,
                 "available": cnt > 0,
@@ -606,19 +512,7 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     if p["requires_key"] and not has_key:
         dm = p.get("default_model") or ""
-        if not dm:
-            return []
-        reason = _blocked_reason(dm)
-        if reason:
-            return [{
-                "id": dm,
-                "available": False,
-                "permanent_unavailable": True,
-                "reason": reason,
-                "vision": _is_vision_model(dm),
-                "status": "Unavailable",
-            }]
-        return [{"id": dm, "available": False, "vision": _is_vision_model(dm), "status": "API Key Required"}]
+        return [{"id": dm, "available": False, "vision": _is_vision_model(dm), "status": "API Key Required"}] if dm else []
 
     r = requests.get(f"{base}/models", headers=_headers(p), timeout=(10, 25))
     r.raise_for_status()
@@ -633,24 +527,12 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
                 if not mid or mid in seen:
                     continue
                 is_free = _is_free_model(item)
-                reason = _blocked_reason(mid)
-                if p["id"] == "kilo" and not has_key and not is_free and not reason:
+                if p["id"] == "kilo" and not has_key and not is_free:
                     continue
                 seen.add(mid)
                 vis = _is_vision_model(mid)
-                if reason:
-                    out.append({
-                        "id": mid,
-                        "available": False,
-                        "permanent_unavailable": True,
-                        "reason": reason,
-                        "vision": vis,
-                        "status": "Unavailable",
-                        "_free": False,
-                    })
-                else:
-                    tags = [t for t in (("Vision" if vis else ""), ("Free" if is_free else ""), "Available") if t]
-                    out.append({"id": mid, "available": True, "vision": vis, "status": " • ".join(tags), "_free": is_free})
+                tags = [t for t in (("Vision" if vis else ""), ("Free" if is_free else ""), "Available") if t]
+                out.append({"id": mid, "available": True, "vision": vis, "status": " • ".join(tags), "_free": is_free})
             elif isinstance(item, str) and item.strip():
                 mid = item.strip()
                 if mid in seen:
@@ -658,34 +540,10 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
                 seen.add(mid)
                 is_free = _is_free_model({"id": mid})
                 vis = _is_vision_model(mid)
-                reason = _blocked_reason(mid)
-                if reason:
-                    out.append({
-                        "id": mid,
-                        "available": False,
-                        "permanent_unavailable": True,
-                        "reason": reason,
-                        "vision": vis,
-                        "status": "Unavailable",
-                        "_free": False,
-                    })
-                else:
-                    st = ("Vision • " if vis else "") + ("Free • Available" if is_free else "Available")
-                    out.append({"id": mid, "available": True, "vision": vis, "status": st, "_free": is_free})
+                st = ("Vision • " if vis else "") + ("Free • Available" if is_free else "Available")
+                out.append({"id": mid, "available": True, "vision": vis, "status": st, "_free": is_free})
 
-    for blocked_id, reason in PERMANENTLY_UNAVAILABLE_MODELS.items():
-        if blocked_id not in seen and p["kind"] != "horde":
-            out.append({
-                "id": blocked_id,
-                "available": False,
-                "permanent_unavailable": True,
-                "reason": reason,
-                "vision": _is_vision_model(blocked_id),
-                "status": "Unavailable",
-                "_free": False,
-            })
-
-    out.sort(key=lambda x: (bool(x.get("permanent_unavailable")), not x.get("_free", False), x["id"].lower()))
+    out.sort(key=lambda x: (not x.get("_free", False), x["id"].lower()))
     trimmed = out[:100]
     for entry in trimmed:
         entry.pop("_free", None)
@@ -776,16 +634,8 @@ def call_openai_provider(
     openai_msgs: List[Dict[str, Any]],
 ) -> Tuple[str, str, List[str]]:
     chosen = (model or p["default_model"] or "").strip()
-    blocked = _blocked_reason(chosen)
-    if blocked:
-        raise RuntimeError(f"PERMANENT_UNAVAILABLE: {blocked}")
-
     if not chosen:
-        avail = [
-            m["id"]
-            for m in fetch_provider_models_detailed(p)
-            if m.get("available") and not m.get("permanent_unavailable")
-        ]
+        avail = [m["id"] for m in fetch_provider_models_detailed(p) if m.get("available")]
         if not avail:
             raise RuntimeError("No model specified or available")
         chosen = avail[0]
@@ -833,9 +683,6 @@ def call_horde_provider(p: Dict[str, Any], model: str, messages: List[Dict[str, 
     }
     chosen = (model or p["default_model"] or "").strip()
     if chosen and chosen.lower() != "any available model":
-        blocked = _blocked_reason(chosen)
-        if blocked:
-            raise RuntimeError(f"PERMANENT_UNAVAILABLE: {blocked}")
         payload["models"] = [chosen]
 
     r = requests.post(f"{base}/generate/text/async", json=payload, headers=h, timeout=(12, 30))
@@ -940,35 +787,14 @@ async def get_models(
         detailed_models = fetch_provider_models_detailed(p)
         dm = p.get("default_model") or ""
         if dm and not any(m["id"] == dm for m in detailed_models):
-            reason = _blocked_reason(dm)
-            if reason:
-                detailed_models = [{
-                    "id": dm,
-                    "available": False,
-                    "permanent_unavailable": True,
-                    "reason": reason,
-                    "vision": _is_vision_model(dm),
-                    "status": "Unavailable",
-                }] + detailed_models
-            else:
-                is_avail = (not p["requires_key"]) or bool(p.get("api_key"))
-                vis = _is_vision_model(dm)
-                st = ("Vision • Available" if vis else "Available") if is_avail else "API Key Required"
-                detailed_models = [{"id": dm, "available": is_avail, "vision": vis, "status": st}] + detailed_models
+            is_avail = (not p["requires_key"]) or bool(p.get("api_key"))
+            vis = _is_vision_model(dm)
+            st = ("Vision • Available" if vis else "Available") if is_avail else "API Key Required"
+            detailed_models = [{"id": dm, "available": is_avail, "vision": vis, "status": st}] + detailed_models
         return {"provider": p["id"], "models": detailed_models}
     except Exception as e:
         dm = p.get("default_model") or ""
-        fb = []
-        if dm:
-            reason = _blocked_reason(dm)
-            fb = [{
-                "id": dm,
-                "available": False,
-                "permanent_unavailable": bool(reason),
-                "reason": reason or "Check failed",
-                "vision": _is_vision_model(dm),
-                "status": "Unavailable" if reason else "Check Failed",
-            }]
+        fb = [{"id": dm, "available": False, "vision": _is_vision_model(dm), "status": "Check Failed"}] if dm else []
         return {"provider": p["id"], "models": fb, "warning": str(e)[:200]}
 
 
@@ -986,28 +812,6 @@ async def chat(
 
     if not req.messages:
         raise HTTPException(status_code=400, detail="messages cannot be empty")
-
-    requested_blocked_reason = _blocked_reason(req.model)
-    if requested_blocked_reason:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "model_permanently_unavailable",
-                "model": req.model,
-                "permanent_unavailable": True,
-                "reason": requested_blocked_reason,
-            },
-        )
-
-    last_user_msg = next((m for m in reversed(req.messages) if m.role == "user"), None)
-    if last_user_msg is not None:
-        att_names = [a.name for a in (last_user_msg.attachments or []) if a.name]
-        _record_chat_turn(
-            device_id=device_id,
-            role="user",
-            content=last_user_msg.content or "",
-            attachment_names=att_names,
-        )
 
     has_images = any(
         any(a.type == "image" and _normalize_image_url(a) for a in (m.attachments or []))
@@ -1051,8 +855,6 @@ async def chat(
             continue
 
         raw_model = req.model if (idx == 0 and req.model) else p["default_model"]
-        if _blocked_reason(raw_model):
-            raw_model = p["vision_model"] if has_images else ""
         chosen_model = _pick_vision_model(p, raw_model) if has_images else raw_model
 
         try:
@@ -1063,20 +865,11 @@ async def chat(
                     reply, used_model, images = call_openai_provider(p, chosen_model, openai_msgs)
                 except Exception as first_err:
                     fallback_vis = (p.get("vision_model") or "").strip()
-                    if has_images and fallback_vis and fallback_vis != chosen_model and not _blocked_reason(fallback_vis):
+                    if has_images and fallback_vis and fallback_vis != chosen_model:
                         print(f"[VISION RETRY] provider={p['id']} from={chosen_model} to={fallback_vis} err={str(first_err)[:140]}")
                         reply, used_model, images = call_openai_provider(p, fallback_vis, openai_msgs)
                     else:
                         raise
-
-            _record_chat_turn(
-                device_id=device_id,
-                role="assistant",
-                content=reply,
-                provider=p["name"],
-                model=used_model,
-                fallback_used=idx > 0,
-            )
 
             payload: Dict[str, Any] = {
                 "reply": reply,
@@ -1097,48 +890,6 @@ async def chat(
             failures.append({"provider": p["name"], "error": err_msg})
 
     raise HTTPException(status_code=502, detail={"message": "All providers failed", "failures": failures})
-
-
-@app.get("/admin/chats")
-def admin_chats(
-    device_id: Optional[str] = Query(default=None),
-    limit: int = Query(default=30, ge=1, le=200),
-    x_admin_key: Optional[str] = Header(default=None, alias="X-Admin-Key"),
-):
-    _require_admin(x_admin_key)
-    now = time.time()
-    with _CHAT_LOCK:
-        _prune_chats_unlocked(now)
-        if device_id:
-            dev = device_id.strip()
-            items = list(_CHAT_BUFFER.get(dev, ()))[-limit:]
-            return {
-                "ttl_seconds": CHAT_TTL_SECONDS,
-                "device_id": dev,
-                "count": len(items),
-                "chats": items,
-            }
-        chats_by_device = {dev: list(q)[-limit:] for dev, q in _CHAT_BUFFER.items()}
-        return {
-            "ttl_seconds": CHAT_TTL_SECONDS,
-            "devices": len(chats_by_device),
-            "chats_by_device": chats_by_device,
-        }
-
-
-@app.delete("/admin/chats")
-def clear_admin_chats(
-    device_id: Optional[str] = Query(default=None),
-    x_admin_key: Optional[str] = Header(default=None, alias="X-Admin-Key"),
-):
-    _require_admin(x_admin_key)
-    with _CHAT_LOCK:
-        if device_id:
-            dev = device_id.strip()
-            _CHAT_BUFFER.pop(dev, None)
-            return {"cleared": dev}
-        _CHAT_BUFFER.clear()
-        return {"cleared": "all"}
 
 
 @app.get("/admin/stats")
