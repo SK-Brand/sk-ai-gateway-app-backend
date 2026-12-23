@@ -436,7 +436,7 @@ def get_providers() -> List[Dict[str, Any]]:
             "kind": "openai",
             "base_url": os.getenv("NVIDIA_BASE_URL", NVIDIA_DEFAULT_URL).rstrip("/"),
             "api_key": os.getenv("NVIDIA_API_KEY", "").strip(),
-            "default_model": os.getenv("NVIDIA_MODEL", "meta/llama-3.1-8b-instruct").strip(),
+            "default_model": os.getenv("NVIDIA_MODEL", "").strip(),
             "timeout": int(os.getenv("NVIDIA_TIMEOUT", "90")),
             "requires_key": True,
             "slow": False,
@@ -565,9 +565,18 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
             if not name or name in seen:
                 continue
             seen.add(name)
-            if _blocked_reason(name):
-                continue
             cnt = int(m.get("count") or 0)
+            reason = _blocked_reason(name)
+            if reason:
+                detailed.append({
+                    "id": name,
+                    "available": False,
+                    "permanent_unavailable": True,
+                    "reason": reason,
+                    "vision": False,
+                    "status": "Unavailable",
+                })
+                continue
             detailed.append({
                 "id": name,
                 "available": cnt > 0,
@@ -576,12 +585,23 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
             })
             if len(detailed) >= 50:
                 break
+        detailed.sort(key=lambda x: (bool(x.get("permanent_unavailable")), not x.get("available", False), x["id"].lower()))
         return detailed
 
     if p["requires_key"] and not has_key:
         dm = p.get("default_model") or ""
-        if not dm or _blocked_reason(dm):
+        if not dm:
             return []
+        reason = _blocked_reason(dm)
+        if reason:
+            return [{
+                "id": dm,
+                "available": False,
+                "permanent_unavailable": True,
+                "reason": reason,
+                "vision": p["id"] == "google",
+                "status": "Unavailable",
+            }]
         return [{"id": dm, "available": False, "vision": p["id"] == "google", "status": "API Key Required"}]
 
     r = requests.get(f"{base}/models", headers=_headers(p), timeout=(10, 25))
@@ -594,27 +614,63 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
         for item in raw:
             if isinstance(item, dict):
                 mid = str(item.get("id") or item.get("name") or "").removeprefix("models/").strip()
-                if not mid or mid in seen or _blocked_reason(mid):
+                if not mid or mid in seen:
                     continue
                 is_free = _is_free_model(item)
-                if p["id"] == "kilo" and not has_key and not is_free:
+                reason = _blocked_reason(mid)
+                if p["id"] == "kilo" and not has_key and not is_free and not reason:
                     continue
                 seen.add(mid)
                 vis = p["id"] == "google"
-                tags = [t for t in (("Vision" if vis else ""), ("Free" if is_free else ""), "Available") if t]
-                out.append({"id": mid, "available": True, "vision": vis, "status": " • ".join(tags), "_free": is_free})
+                if reason:
+                    out.append({
+                        "id": mid,
+                        "available": False,
+                        "permanent_unavailable": True,
+                        "reason": reason,
+                        "vision": vis,
+                        "status": "Unavailable",
+                        "_free": False,
+                    })
+                else:
+                    tags = [t for t in (("Vision" if vis else ""), ("Free" if is_free else ""), "Available") if t]
+                    out.append({"id": mid, "available": True, "vision": vis, "status": " • ".join(tags), "_free": is_free})
             elif isinstance(item, str) and item.strip():
                 mid = item.strip()
-                if mid in seen or _blocked_reason(mid):
+                if mid in seen:
                     continue
                 seen.add(mid)
                 is_free = _is_free_model({"id": mid})
                 vis = p["id"] == "google"
-                st = ("Vision • " if vis else "") + ("Free • Available" if is_free else "Available")
-                out.append({"id": mid, "available": True, "vision": vis, "status": st, "_free": is_free})
+                reason = _blocked_reason(mid)
+                if reason:
+                    out.append({
+                        "id": mid,
+                        "available": False,
+                        "permanent_unavailable": True,
+                        "reason": reason,
+                        "vision": vis,
+                        "status": "Unavailable",
+                        "_free": False,
+                    })
+                else:
+                    st = ("Vision • " if vis else "") + ("Free • Available" if is_free else "Available")
+                    out.append({"id": mid, "available": True, "vision": vis, "status": st, "_free": is_free})
 
-    out.sort(key=lambda x: (not x.get("_free", False), x["id"].lower()))
-    trimmed = out[:100]
+    for blocked_id, reason in PERMANENTLY_UNAVAILABLE_MODELS.items():
+        if blocked_id not in seen and p["kind"] != "horde":
+            out.append({
+                "id": blocked_id,
+                "available": False,
+                "permanent_unavailable": True,
+                "reason": reason,
+                "vision": p["id"] == "google",
+                "status": "Unavailable",
+                "_free": False,
+            })
+
+    out.sort(key=lambda x: (bool(x.get("permanent_unavailable")), not x.get("_free", False), x["id"].lower()))
+    trimmed = out[:150]
     for entry in trimmed:
         entry.pop("_free", None)
     return trimmed
@@ -863,21 +919,35 @@ async def get_models(
     try:
         detailed_models = fetch_provider_models_detailed(p)
         dm = p.get("default_model") or ""
-        if dm and not _blocked_reason(dm) and not any(m["id"] == dm for m in detailed_models):
-            is_avail = (not p["requires_key"]) or bool(p.get("api_key"))
-            vis = p["id"] == "google"
-            st = ("Vision • Available" if vis else "Available") if is_avail else "API Key Required"
-            detailed_models = [{"id": dm, "available": is_avail, "vision": vis, "status": st}] + detailed_models
+        if dm and not any(m["id"] == dm for m in detailed_models):
+            reason = _blocked_reason(dm)
+            if reason:
+                detailed_models = [{
+                    "id": dm,
+                    "available": False,
+                    "permanent_unavailable": True,
+                    "reason": reason,
+                    "vision": p["id"] == "google",
+                    "status": "Unavailable",
+                }] + detailed_models
+            else:
+                is_avail = (not p["requires_key"]) or bool(p.get("api_key"))
+                vis = p["id"] == "google"
+                st = ("Vision • Available" if vis else "Available") if is_avail else "API Key Required"
+                detailed_models = [{"id": dm, "available": is_avail, "vision": vis, "status": st}] + detailed_models
         return {"provider": p["id"], "models": detailed_models}
     except Exception as e:
         dm = p.get("default_model") or ""
         fb = []
-        if dm and not _blocked_reason(dm):
+        if dm:
+            reason = _blocked_reason(dm)
             fb = [{
                 "id": dm,
                 "available": False,
+                "permanent_unavailable": bool(reason),
+                "reason": reason or "Check failed",
                 "vision": p["id"] == "google",
-                "status": "Check Failed",
+                "status": "Unavailable" if reason else "Check Failed",
             }]
         return {"provider": p["id"], "models": fb, "warning": str(e)[:200]}
 
