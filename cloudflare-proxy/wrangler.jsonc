@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "sk-ai-gateway-proxy",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-24",
+  "vars": {
+    "PROVIDER_BASE_URL": "https://api.openai.com/v1",
+    "DEFAULT_MODEL": "gpt-4o-mini",
+    "REQUEST_TIMEOUT_MS": "20000"
+  }
+}
