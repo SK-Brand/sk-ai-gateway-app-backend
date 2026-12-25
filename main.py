@@ -1,3 +1,4 @@
+import concurrent.futures
 import json, os, re, threading, time
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
@@ -10,7 +11,7 @@ APP_NAME = "SK Creation - AI Gateway"
 DEVELOPER = "Satyam Kalaskar"
 OWNER = "Satyam Kalaskar"
 BRAND = "SK Creation"
-VERSION = "1.3.6"
+VERSION = "1.3.7"
 
 APP_STORE_URL = "https://appstore-sk-creation.netlify.app/"
 FEEDBACK_URL = "https://my-app-store-sk-ai-gateway-app.netlify.app/"
@@ -33,6 +34,9 @@ NVIDIA_DEFAULT_URL = "https://integrate.api.nvidia.com/v1"
 
 GOOGLE_DEFAULT_MODEL = "gemini-3-flash-preview"
 KILO_VISION_AUTO_MODEL = os.getenv("KILO_VISION_AUTO_MODEL", "openrouter/free").strip()
+KILO_VISION_CACHE_TTL = max(60, int(os.getenv("KILO_VISION_CACHE_TTL", "900")))
+G4F_DEFAULT_MODEL = os.getenv("G4F_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+G4F_TIMEOUT_SECONDS = max(5, int(os.getenv("G4F_TIMEOUT", "25")))
 
 PERMANENTLY_UNAVAILABLE_MODELS: Dict[str, str] = {
     "nvidia/nemotron-3-super-free": "Model is permanently unavailable for chat.",
@@ -85,6 +89,8 @@ _STATE_LOCK = threading.RLock()
 _RATE_BUCKETS: Dict[str, List[float]] = {}
 _CHAT_LOCK = threading.Lock()
 _CHAT_BUFFER: Dict[str, deque] = {}
+_VISION_CACHE_LOCK = threading.Lock()
+_KILO_VISION_CACHE: Dict[str, Any] = {"expires_at": 0.0, "models": []}
 
 ALLOWED_ORIGINS = [
     "https://sk-ai-gateway-panel.netlify.app",
@@ -440,6 +446,17 @@ def get_providers() -> List[Dict[str, Any]]:
             "slow": False,
         },
         {
+            "id": "g4f",
+            "name": "g4f",
+            "kind": "g4f",
+            "base_url": "",
+            "api_key": "",
+            "default_model": G4F_DEFAULT_MODEL,
+            "timeout": G4F_TIMEOUT_SECONDS,
+            "requires_key": False,
+            "slow": True,
+        },
+        {
             "id": "horde",
             "name": "AI Horde",
             "kind": "horde",
@@ -507,6 +524,64 @@ def _is_free_model(item: Dict[str, Any]) -> bool:
     return mid.endswith(":free") or "free" in mid
 
 
+def _model_supports_vision(item: Dict[str, Any]) -> bool:
+    mid = str(item.get("id") or item.get("name") or "").lower()
+    if any(tok in mid for tok in ("vision", "vl", "4o", "gemini", "pixtral", "llava", "qwen-vl", "gemma-3")):
+        return True
+    arch = item.get("architecture") if isinstance(item.get("architecture"), dict) else {}
+    modalities: List[str] = []
+    for key in ("input_modalities", "modality"):
+        val = arch.get(key) or item.get(key)
+        if isinstance(val, list):
+            modalities.extend(str(x).lower() for x in val)
+        elif isinstance(val, str):
+            modalities.append(val.lower())
+    caps = item.get("capabilities")
+    if isinstance(caps, dict):
+        if caps.get("vision") or caps.get("image") or caps.get("multimodal"):
+            return True
+    joined = " ".join(modalities)
+    return any(tok in joined for tok in ("image", "vision", "multimodal"))
+
+
+def fetch_kilo_vision_models(kilo_provider: Dict[str, Any]) -> List[str]:
+    now = time.time()
+    with _VISION_CACHE_LOCK:
+        if now < float(_KILO_VISION_CACHE.get("expires_at") or 0.0) and _KILO_VISION_CACHE.get("models"):
+            return list(_KILO_VISION_CACHE["models"])
+
+    try:
+        r = requests.get(f"{kilo_provider['base_url']}/models", headers=_headers(kilo_provider), timeout=(10, 20))
+        r.raise_for_status()
+        data = r.json()
+        raw = data.get("data", data.get("models", [])) if isinstance(data, dict) else data
+        has_key = bool(kilo_provider.get("api_key"))
+        vision_ids: List[str] = []
+        seen = set()
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or item.get("name") or "").removeprefix("models/").strip()
+                if not mid or mid in seen or _blocked_reason(mid):
+                    continue
+                if not has_key and not _is_free_model(item):
+                    continue
+                if _model_supports_vision(item):
+                    seen.add(mid)
+                    vision_ids.append(mid)
+        if vision_ids:
+            with _VISION_CACHE_LOCK:
+                _KILO_VISION_CACHE["models"] = vision_ids
+                _KILO_VISION_CACHE["expires_at"] = now + KILO_VISION_CACHE_TTL
+            return list(vision_ids)
+    except Exception as e:
+        print(f"[KILO VISION DISCOVERY WARN] {str(e)[:180]}")
+
+    with _VISION_CACHE_LOCK:
+        return list(_KILO_VISION_CACHE.get("models") or [])
+
+
 def _normalize_image_url(att: ChatAttachment) -> Optional[str]:
     raw = (att.data_url or "").strip()
     if not raw:
@@ -545,6 +620,9 @@ def _post_with_retry(
 def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
     base = p["base_url"]
     has_key = bool(p.get("api_key"))
+
+    if p["kind"] == "g4f":
+        return [{"id": p.get("default_model") or G4F_DEFAULT_MODEL, "available": True, "status": "Free • Available"}]
 
     if p["kind"] == "horde":
         r = requests.get(
@@ -735,6 +813,40 @@ def call_openai_provider(
     return reply, str(body.get("model") or chosen), images
 
 
+def call_g4f_provider(p: Dict[str, Any], model: str, messages: List[Dict[str, str]]) -> Tuple[str, str, List[str]]:
+    target_model = (model or p.get("default_model") or G4F_DEFAULT_MODEL).strip() or G4F_DEFAULT_MODEL
+    blocked = _blocked_reason(target_model)
+    if blocked:
+        raise RuntimeError(f"PERMANENT_UNAVAILABLE: {blocked}")
+
+    def _run_sync() -> str:
+        from g4f.client import Client as G4FClient
+
+        client = G4FClient()
+        resp = client.chat.completions.create(
+            model=target_model,
+            messages=messages,
+        )
+        choices = getattr(resp, "choices", None) or []
+        if not choices:
+            return ""
+        msg = getattr(choices[0], "message", None)
+        return str(getattr(msg, "content", "") or "").strip()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_run_sync)
+        try:
+            reply = future.result(timeout=float(p.get("timeout") or G4F_TIMEOUT_SECONDS))
+        except concurrent.futures.TimeoutError as exc:
+            raise RuntimeError("g4f timed out") from exc
+        except ImportError as exc:
+            raise RuntimeError("g4f package is not installed") from exc
+
+    if not reply:
+        raise RuntimeError("g4f returned empty response")
+    return reply, f"g4f/{target_model}", []
+
+
 def _format_horde_prompt(messages: List[Dict[str, str]]) -> str:
     parts = [f"{m['role'].capitalize()}: {m['content']}" for m in messages[-12:]]
     parts.append("Assistant:")
@@ -828,6 +940,7 @@ async def status(
                 "requires_key": p["requires_key"],
                 "configured": (not p["requires_key"]) or bool(p["api_key"]),
                 "slow": p["slow"],
+                "vision_supported": p["kind"] != "horde" and p["kind"] != "g4f",
             }
             for p in providers
         ],
@@ -926,19 +1039,37 @@ async def chat(
         req_provider = "kilo"
     primary = by_id.get(req_provider) or effective_providers[0]
 
+    if has_images and primary["kind"] == "horde":
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "vision_unsupported_by_provider",
+                "provider": primary["id"],
+                "message": "AI Horde does not support chat image analysis.",
+                "ocr_recommended": True,
+                "fallback_note": "Use on-device OCR",
+            },
+        )
+
     sys_text = _build_system_prompt(req.system_prompt)
     openai_msgs = _build_openai_messages(sys_text, req.messages)
     plain_msgs = _build_plain_messages(sys_text, req.messages)
 
     failures: List[Dict[str, str]] = []
 
-    # Step 1: Direct vision on primary provider/model
+    # Step 1: Primary call (dynamic Kilo vision routing when images are present)
     primary_model = (req.model or "").strip()
-    if not primary_model:
-        if has_images and primary["id"] == "kilo":
+    if has_images and primary["id"] == "kilo":
+        kilo_vision_models = fetch_kilo_vision_models(primary)
+        if primary_model and primary_model in kilo_vision_models:
+            pass
+        elif kilo_vision_models:
+            primary_model = kilo_vision_models[0]
+        elif not primary_model:
             primary_model = primary.get("vision_auto_model") or KILO_VISION_AUTO_MODEL
-        else:
-            primary_model = primary.get("default_model") or ""
+    elif not primary_model:
+        primary_model = primary.get("default_model") or ""
+
     if _blocked_reason(primary_model):
         primary_model = primary.get("default_model") or ""
 
@@ -948,6 +1079,8 @@ async def chat(
         try:
             if primary["kind"] == "horde":
                 reply, used_model, images = call_horde_provider(primary, primary_model, plain_msgs)
+            elif primary["kind"] == "g4f":
+                reply, used_model, images = call_g4f_provider(primary, primary_model, plain_msgs)
             else:
                 reply, used_model, images = call_openai_provider(
                     primary,
@@ -982,7 +1115,7 @@ async def chat(
             print(f"[CHAT FAIL] provider={primary['id']} model={primary_model} err={err_msg}")
             failures.append({"provider": primary["name"], "error": err_msg})
 
-    # Step 2: If images were sent and primary failed, try Google AI Studio fallback if key is configured
+    # Step 2: Vision fallback to Google AI Studio (if configured)
     google_p = by_id.get("google")
     if has_images and req.auto_fallback and primary["id"] != "google" and google_p and google_p.get("api_key"):
         google_model = google_p.get("default_model") or GOOGLE_DEFAULT_MODEL
@@ -993,7 +1126,6 @@ async def chat(
                 openai_msgs,
                 allow_model_discovery=False,
             )
-            fallback_note = "Switched to Google AI Studio"
             _record_chat_turn(
                 device_id=device_id,
                 role="assistant",
@@ -1008,7 +1140,7 @@ async def chat(
                 "provider_id": google_p["id"],
                 "model": used_model,
                 "fallback_used": True,
-                "fallback_note": fallback_note,
+                "fallback_note": "Switched to Google AI Studio",
                 "failures": failures,
             }
             if images:
@@ -1021,12 +1153,12 @@ async def chat(
             print(f"[CHAT FALLBACK FAIL] provider=google model={google_model} err={err_msg}")
             failures.append({"provider": google_p["name"], "error": err_msg})
 
-    # Step 3: Text-only fallback for non-image requests when auto_fallback is enabled
+    # Step 3: Text-only fallback (includes g4f, excludes AI Horde) for non-image requests
     if not has_images and req.auto_fallback:
         others = [
             p
             for p in effective_providers
-            if p["id"] != primary["id"] and ((not p["requires_key"]) or bool(p["api_key"]))
+            if p["id"] != primary["id"] and p["kind"] != "horde" and ((not p["requires_key"]) or bool(p["api_key"]))
         ]
         others.sort(key=lambda p: p["slow"])
         for p in others:
@@ -1034,8 +1166,8 @@ async def chat(
             if _blocked_reason(chosen_model):
                 chosen_model = ""
             try:
-                if p["kind"] == "horde":
-                    reply, used_model, images = call_horde_provider(p, chosen_model, plain_msgs)
+                if p["kind"] == "g4f":
+                    reply, used_model, images = call_g4f_provider(p, chosen_model, plain_msgs)
                 else:
                     reply, used_model, images = call_openai_provider(p, chosen_model, openai_msgs)
 
