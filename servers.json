@@ -1,0 +1,5 @@
+{
+  "brand": "SK Creation",
+  "server2": "https://your-backup-server.example.com",
+  "server2_enabled": false
+}
