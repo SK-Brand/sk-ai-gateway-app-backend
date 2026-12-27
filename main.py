@@ -10,7 +10,7 @@ APP_NAME = "SK Creation - AI Gateway"
 DEVELOPER = "Satyam Kalaskar"
 OWNER = "Satyam Kalaskar"
 BRAND = "SK Creation"
-VERSION = "1.3.9"
+VERSION = "1.3.6"
 
 APP_STORE_URL = "https://appstore-sk-creation.netlify.app/"
 FEEDBACK_URL = "https://my-app-store-sk-ai-gateway-app.netlify.app/"
@@ -33,9 +33,45 @@ NVIDIA_DEFAULT_URL = "https://integrate.api.nvidia.com/v1"
 
 GOOGLE_DEFAULT_MODEL = "gemini-3-flash-preview"
 KILO_VISION_AUTO_MODEL = os.getenv("KILO_VISION_AUTO_MODEL", "openrouter/free").strip()
-KILO_VISION_CACHE_TTL = max(60, int(os.getenv("KILO_VISION_CACHE_TTL", "900")))
-MODEL_HEALTH_TTL = max(60, int(os.getenv("MODEL_HEALTH_TTL", "900")))
-PROBE_MODEL_HEALTH = os.getenv("PROBE_MODEL_HEALTH", "false").strip().lower() in ("1", "true", "yes", "on")
+
+PERMANENTLY_UNAVAILABLE_MODELS: Dict[str, str] = {
+    "nvidia/nemotron-3-super-free": "Model is permanently unavailable for chat.",
+    "google/lyria-3-clip-preview": "Audio-only model; not supported for chat.",
+    "google/lyria-3-pro-preview": "Audio-only model; not supported for chat.",
+    "google/lyria-4": "Audio-only model; not supported for chat.",
+    "google/gemini-2.5-flash:free": "Marked permanently unavailable on router.",
+    "gemini-2.5-flash-lite": "Marked permanently unavailable.",
+    "gemini-2.5-flash-native-audio-latest": "Audio model; not supported here.",
+    "gemini-2.5-flash-native-audio-preview-09-2025": "Audio preview; not supported here.",
+    "gemini-2.5-flash-native-audio-preview-12-2025": "Audio preview; not supported here.",
+    "gemini-2.5-flash-preview-tts": "TTS model; not supported for chat.",
+    "gemini-2.5-pro": "Marked permanently unavailable.",
+    "gemini-2.5-pro-preview-tts": "TTS model; not supported for chat.",
+    "gemini-2.5-computer-use-preview-10-2025": "Preview model; not supported here.",
+    "gemini-2.5-flash": "Marked permanently unavailable.",
+    "gemini-2.5-flash-image": "Image model; not supported for chat.",
+    "antigravity-preview-05-2026": "Preview model; not supported here.",
+    "antigravity-preview-09-2026": "Preview model; not supported here.",
+    "antigravity-preview-latest": "Preview model; not supported here.",
+    "aqa": "Deprecated/unavailable model.",
+    "deep-research-max-preview-04-2026": "Unavailable preview model.",
+    "deep-research-preview-04-2026": "Unavailable preview model.",
+}
+
+
+def _blocked_reason(model_id: Optional[str]) -> Optional[str]:
+    mid = (model_id or "").removeprefix("models/").strip().lower()
+    if not mid:
+        return None
+    if mid in PERMANENTLY_UNAVAILABLE_MODELS:
+        return PERMANENTLY_UNAVAILABLE_MODELS[mid]
+    short = mid.split("/")[-1]
+    if short in PERMANENTLY_UNAVAILABLE_MODELS:
+        return PERMANENTLY_UNAVAILABLE_MODELS[short]
+    if "lyria" in mid:
+        return "Audio-only model; not supported for chat."
+    return None
+
 
 ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY", "sk-admin-change-me").strip()
 DEFAULT_RATE_LIMIT_PER_MINUTE = max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "25")))
@@ -49,11 +85,6 @@ _STATE_LOCK = threading.RLock()
 _RATE_BUCKETS: Dict[str, List[float]] = {}
 _CHAT_LOCK = threading.Lock()
 _CHAT_BUFFER: Dict[str, deque] = {}
-_VISION_CACHE_LOCK = threading.Lock()
-_KILO_VISION_CACHE: Dict[str, Any] = {"expires_at": 0.0, "models": []}
-_MODEL_HEALTH_LOCK = threading.Lock()
-# key: f"{provider_id}:{model_id_lower}" -> {"expires_at": float, "reason": str, "status_code": int | None}
-_TEMP_UNAVAILABLE_CACHE: Dict[str, Dict[str, Any]] = {}
 
 ALLOWED_ORIGINS = [
     "https://sk-ai-gateway-panel.netlify.app",
@@ -119,54 +150,6 @@ class AdminMaintenanceRequest(BaseModel):
 
 class AdminRateLimitRequest(BaseModel):
     rate_limit_per_minute: int
-
-
-def _normalize_model_id(model_id: Optional[str]) -> str:
-    return (model_id or "").removeprefix("models/").strip()
-
-
-def _mark_temp_unavailable(
-    provider_id: str,
-    model_id: Optional[str],
-    reason: str,
-    status_code: Optional[int] = None,
-    ttl: int = MODEL_HEALTH_TTL,
-) -> None:
-    mid = _normalize_model_id(model_id).lower()
-    if not mid:
-        return
-    key = f"{provider_id.lower()}:{mid}"
-    with _MODEL_HEALTH_LOCK:
-        _TEMP_UNAVAILABLE_CACHE[key] = {
-            "expires_at": time.time() + max(30, ttl),
-            "reason": (reason or "Temporarily unavailable")[:140],
-            "status_code": status_code,
-        }
-
-
-def _clear_temp_unavailable(provider_id: str, model_id: Optional[str]) -> None:
-    mid = _normalize_model_id(model_id).lower()
-    if not mid:
-        return
-    key = f"{provider_id.lower()}:{mid}"
-    with _MODEL_HEALTH_LOCK:
-        _TEMP_UNAVAILABLE_CACHE.pop(key, None)
-
-
-def _get_temp_unavailable(provider_id: str, model_id: Optional[str]) -> Optional[Dict[str, Any]]:
-    mid = _normalize_model_id(model_id).lower()
-    if not mid:
-        return None
-    now = time.time()
-    key = f"{provider_id.lower()}:{mid}"
-    with _MODEL_HEALTH_LOCK:
-        rec = _TEMP_UNAVAILABLE_CACHE.get(key)
-        if not rec:
-            return None
-        if float(rec.get("expires_at") or 0.0) <= now:
-            _TEMP_UNAVAILABLE_CACHE.pop(key, None)
-            return None
-        return dict(rec)
 
 
 def _default_state() -> Dict[str, Any]:
@@ -524,75 +507,6 @@ def _is_free_model(item: Dict[str, Any]) -> bool:
     return mid.endswith(":free") or "free" in mid
 
 
-def _model_supports_vision(item: Dict[str, Any]) -> bool:
-    mid = str(item.get("id") or item.get("name") or "").lower()
-    if any(tok in mid for tok in ("vision", "vl", "4o", "gemini", "pixtral", "llava", "qwen-vl", "gemma-3")):
-        return True
-    arch = item.get("architecture") if isinstance(item.get("architecture"), dict) else {}
-    modalities: List[str] = []
-    for key in ("input_modalities", "modality"):
-        val = arch.get(key) or item.get(key)
-        if isinstance(val, list):
-            modalities.extend(str(x).lower() for x in val)
-        elif isinstance(val, str):
-            modalities.append(val.lower())
-    caps = item.get("capabilities")
-    if isinstance(caps, dict):
-        if caps.get("vision") or caps.get("image") or caps.get("multimodal"):
-            return True
-    joined = " ".join(modalities)
-    return any(tok in joined for tok in ("image", "vision", "multimodal"))
-
-
-def _extract_live_item_unavailable_reason(item: Dict[str, Any]) -> Optional[str]:
-    if item.get("available") is False or item.get("disabled") is True or item.get("deprecated") is True:
-        return str(item.get("status_message") or item.get("reason") or "Provider marked unavailable")
-    status_val = str(item.get("status") or "").lower()
-    if any(tok in status_val for tok in ("unavailable", "offline", "disabled", "deprecated", "down")):
-        return str(item.get("status") or "Temporarily unavailable")
-    return None
-
-
-def fetch_kilo_vision_models(kilo_provider: Dict[str, Any]) -> List[str]:
-    now = time.time()
-    with _VISION_CACHE_LOCK:
-        if now < float(_KILO_VISION_CACHE.get("expires_at") or 0.0) and _KILO_VISION_CACHE.get("models"):
-            return list(_KILO_VISION_CACHE["models"])
-
-    try:
-        r = requests.get(f"{kilo_provider['base_url']}/models", headers=_headers(kilo_provider), timeout=(10, 20))
-        r.raise_for_status()
-        data = r.json()
-        raw = data.get("data", data.get("models", [])) if isinstance(data, dict) else data
-        has_key = bool(kilo_provider.get("api_key"))
-        vision_ids: List[str] = []
-        seen = set()
-        if isinstance(raw, list):
-            for item in raw:
-                if not isinstance(item, dict):
-                    continue
-                mid = _normalize_model_id(str(item.get("id") or item.get("name") or ""))
-                if not mid or mid in seen:
-                    continue
-                if _extract_live_item_unavailable_reason(item) or _get_temp_unavailable("kilo", mid):
-                    continue
-                if not has_key and not _is_free_model(item):
-                    continue
-                if _model_supports_vision(item):
-                    seen.add(mid)
-                    vision_ids.append(mid)
-        if vision_ids:
-            with _VISION_CACHE_LOCK:
-                _KILO_VISION_CACHE["models"] = vision_ids
-                _KILO_VISION_CACHE["expires_at"] = now + KILO_VISION_CACHE_TTL
-            return list(vision_ids)
-    except Exception as e:
-        print(f"[KILO VISION DISCOVERY WARN] {str(e)[:180]}")
-
-    with _VISION_CACHE_LOCK:
-        return list(_KILO_VISION_CACHE.get("models") or [])
-
-
 def _normalize_image_url(att: ChatAttachment) -> Optional[str]:
     raw = (att.data_url or "").strip()
     if not raw:
@@ -628,35 +542,6 @@ def _post_with_retry(
     return last_resp
 
 
-def _probe_openai_model_live(p: Dict[str, Any], model_id: str) -> Optional[str]:
-    try:
-        r = requests.post(
-            f"{p['base_url']}/chat/completions",
-            json={"model": model_id, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1},
-            headers=_headers(p),
-            timeout=(5, 10),
-        )
-        if r.status_code < 400:
-            _clear_temp_unavailable(p["id"], model_id)
-            return None
-        if r.status_code in (404, 410, 422):
-            reason = f"HTTP {r.status_code}"
-            _mark_temp_unavailable(p["id"], model_id, reason, status_code=r.status_code)
-            return reason
-        if r.status_code == 429:
-            reason = "Rate limited (429)"
-            _mark_temp_unavailable(p["id"], model_id, reason, status_code=429, ttl=180)
-            return reason
-        body_l = (r.text or "").lower()
-        if any(tok in body_l for tok in ("not found", "does not exist", "unavailable", "deprecated", "no endpoints")):
-            reason = f"HTTP {r.status_code}"
-            _mark_temp_unavailable(p["id"], model_id, reason, status_code=r.status_code)
-            return reason
-    except Exception:
-        return None
-    return None
-
-
 def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
     base = p["base_url"]
     has_key = bool(p.get("api_key"))
@@ -676,43 +561,23 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
             if not name or name in seen:
                 continue
             seen.add(name)
+            if _blocked_reason(name):
+                continue
             cnt = int(m.get("count") or 0)
-            live_unavail = _get_temp_unavailable(p["id"], name)
-            is_avail = cnt > 0 and not live_unavail
-            if live_unavail:
-                status_str = f"Temporarily unavailable • {live_unavail['reason']}"
-                reason_out: Optional[str] = live_unavail["reason"]
-            elif cnt > 0:
-                status_str = f"Available ({cnt} workers)"
-                reason_out = None
-            else:
-                status_str = "Temporarily unavailable • Offline"
-                reason_out = "Offline"
             detailed.append({
                 "id": name,
-                "available": is_avail,
-                "unavailable": not is_avail,
-                "temporary_unavailable": not is_avail,
-                "status": status_str,
-                "unavailable_reason": reason_out,
+                "available": cnt > 0,
+                "status": f"Available ({cnt} workers)" if cnt > 0 else "Offline",
             })
             if len(detailed) >= 50:
                 break
         return detailed
 
     if p["requires_key"] and not has_key:
-        dm = _normalize_model_id(p.get("default_model"))
-        if not dm:
+        dm = p.get("default_model") or ""
+        if not dm or _blocked_reason(dm):
             return []
-        live_unavail = _get_temp_unavailable(p["id"], dm)
-        return [{
-            "id": dm,
-            "available": False,
-            "unavailable": True,
-            "temporary_unavailable": bool(live_unavail),
-            "status": f"Temporarily unavailable • {live_unavail['reason']}" if live_unavail else "API Key Required",
-            "unavailable_reason": live_unavail["reason"] if live_unavail else "API Key Required",
-        }]
+        return [{"id": dm, "available": False, "status": "API Key Required"}]
 
     r = requests.get(f"{base}/models", headers=_headers(p), timeout=(10, 25))
     r.raise_for_status()
@@ -723,68 +588,25 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
     if isinstance(raw, list):
         for item in raw:
             if isinstance(item, dict):
-                mid = _normalize_model_id(str(item.get("id") or item.get("name") or ""))
-                if not mid or mid in seen:
+                mid = str(item.get("id") or item.get("name") or "").removeprefix("models/").strip()
+                if not mid or mid in seen or _blocked_reason(mid):
                     continue
                 is_free = _is_free_model(item)
                 if p["id"] == "kilo" and not has_key and not is_free:
                     continue
                 seen.add(mid)
-                item_reason = _extract_live_item_unavailable_reason(item)
-                live_unavail = _get_temp_unavailable(p["id"], mid)
-                reason = live_unavail["reason"] if live_unavail else item_reason
-                is_avail = reason is None
-                tags = [
-                    t for t in (
-                        ("Free" if is_free else ""),
-                        ("Temporarily unavailable • " + reason if reason else "Available"),
-                    ) if t
-                ]
-                out.append({
-                    "id": mid,
-                    "available": is_avail,
-                    "unavailable": not is_avail,
-                    "temporary_unavailable": not is_avail,
-                    "status": " • ".join(tags),
-                    "unavailable_reason": reason,
-                    "_free": is_free,
-                })
+                tags = [t for t in (("Free" if is_free else ""), "Available") if t]
+                out.append({"id": mid, "available": True, "status": " • ".join(tags), "_free": is_free})
             elif isinstance(item, str) and item.strip():
-                mid = _normalize_model_id(item)
-                if mid in seen:
+                mid = item.strip()
+                if mid in seen or _blocked_reason(mid):
                     continue
                 seen.add(mid)
                 is_free = _is_free_model({"id": mid})
-                live_unavail = _get_temp_unavailable(p["id"], mid)
-                reason = live_unavail["reason"] if live_unavail else None
-                is_avail = reason is None
-                st = (
-                    f"{'Free • ' if is_free else ''}Temporarily unavailable • {reason}"
-                    if reason
-                    else ("Free • Available" if is_free else "Available")
-                )
-                out.append({
-                    "id": mid,
-                    "available": is_avail,
-                    "unavailable": not is_avail,
-                    "temporary_unavailable": not is_avail,
-                    "status": st,
-                    "unavailable_reason": reason,
-                    "_free": is_free,
-                })
+                st = "Free • Available" if is_free else "Available"
+                out.append({"id": mid, "available": True, "status": st, "_free": is_free})
 
-    if PROBE_MODEL_HEALTH and p["kind"] == "openai":
-        for entry in out[:15]:
-            if entry["available"]:
-                probe_reason = _probe_openai_model_live(p, entry["id"])
-                if probe_reason:
-                    entry["available"] = False
-                    entry["unavailable"] = True
-                    entry["temporary_unavailable"] = True
-                    entry["unavailable_reason"] = probe_reason
-                    entry["status"] = f"Temporarily unavailable • {probe_reason}"
-
-    out.sort(key=lambda x: (not x.get("available", False), not x.get("_free", False), x["id"].lower()))
+    out.sort(key=lambda x: (not x.get("_free", False), x["id"].lower()))
     trimmed = out[:100]
     for entry in trimmed:
         entry.pop("_free", None)
@@ -875,7 +697,10 @@ def call_openai_provider(
     openai_msgs: List[Dict[str, Any]],
     allow_model_discovery: bool = True,
 ) -> Tuple[str, str, List[str]]:
-    chosen = _normalize_model_id(model or p["default_model"])
+    chosen = (model or p["default_model"] or "").strip()
+    blocked = _blocked_reason(chosen)
+    if blocked:
+        raise RuntimeError(f"PERMANENT_UNAVAILABLE: {blocked}")
 
     if not chosen and allow_model_discovery:
         avail = [m["id"] for m in fetch_provider_models_detailed(p) if m.get("available")]
@@ -891,15 +716,7 @@ def call_openai_provider(
         retries=2,
     )
     if r.status_code >= 400:
-        err_snippet = (r.text or "")[:220]
-        err_l = err_snippet.lower()
-        if r.status_code in (404, 410, 422) or any(tok in err_l for tok in ("not found", "does not exist", "deprecated", "no endpoints")):
-            _mark_temp_unavailable(p["id"], chosen, f"HTTP {r.status_code}", status_code=r.status_code)
-        elif r.status_code == 429:
-            _mark_temp_unavailable(p["id"], chosen, "Rate limited (429)", status_code=429, ttl=180)
-        raise RuntimeError(f"HTTP {r.status_code}: {err_snippet}")
-
-    _clear_temp_unavailable(p["id"], chosen)
+        raise RuntimeError(f"HTTP {r.status_code}: {(r.text or '')[:220]}")
     body = r.json()
     msg_obj = (body.get("choices") or [{}])[0].get("message") or {}
     content = msg_obj.get("content")
@@ -932,14 +749,15 @@ def call_horde_provider(p: Dict[str, Any], model: str, messages: List[Dict[str, 
         "slow_workers": True,
         "params": {"max_length": 350, "temperature": 0.7, "top_p": 0.9, "stop_sequence": ["User:"]},
     }
-    chosen = _normalize_model_id(model or p["default_model"])
+    chosen = (model or p["default_model"] or "").strip()
     if chosen and chosen.lower() != "any available model":
+        blocked = _blocked_reason(chosen)
+        if blocked:
+            raise RuntimeError(f"PERMANENT_UNAVAILABLE: {blocked}")
         payload["models"] = [chosen]
 
     r = requests.post(f"{base}/generate/text/async", json=payload, headers=h, timeout=(12, 30))
     if r.status_code >= 400:
-        if chosen and r.status_code in (400, 404, 410):
-            _mark_temp_unavailable(p["id"], chosen, f"HTTP {r.status_code}", status_code=r.status_code)
         raise RuntimeError(f"HTTP {r.status_code}: {(r.text or '')[:220]}")
     job_id = r.json().get("id")
     if not job_id:
@@ -950,8 +768,6 @@ def call_horde_provider(p: Dict[str, Any], model: str, messages: List[Dict[str, 
         time.sleep(3)
         st = requests.get(f"{base}/generate/text/status/{job_id}", headers=h, timeout=(10, 20)).json()
         if st.get("faulted"):
-            if chosen:
-                _mark_temp_unavailable(p["id"], chosen, "Job faulted", ttl=300)
             raise RuntimeError("AI Horde job faulted")
         if st.get("done"):
             gens = st.get("generations") or []
@@ -960,9 +776,7 @@ def call_horde_provider(p: Dict[str, Any], model: str, messages: List[Dict[str, 
             reply = str(gens[0].get("text") or "").split("\nUser:")[0].strip()
             if not reply:
                 raise RuntimeError("Empty generation")
-            used = str(gens[0].get("model") or chosen or "horde")
-            _clear_temp_unavailable(p["id"], used)
-            return reply, used, []
+            return reply, str(gens[0].get("model") or chosen or "horde"), []
     raise RuntimeError("AI Horde timed out while queued")
 
 
@@ -1014,7 +828,6 @@ async def status(
                 "requires_key": p["requires_key"],
                 "configured": (not p["requires_key"]) or bool(p["api_key"]),
                 "slow": p["slow"],
-                "vision_supported": p["kind"] != "horde",
             }
             for p in providers
         ],
@@ -1042,35 +855,20 @@ async def get_models(
     p = _effective_provider(raw_p, custom_key=x_custom_api_key or api_key)
     try:
         detailed_models = fetch_provider_models_detailed(p)
-        dm = _normalize_model_id(p.get("default_model"))
-        if dm and not any(m["id"] == dm for m in detailed_models):
-            live_unavail = _get_temp_unavailable(p["id"], dm)
-            is_avail = ((not p["requires_key"]) or bool(p.get("api_key"))) and not live_unavail
-            st = (
-                f"Temporarily unavailable • {live_unavail['reason']}"
-                if live_unavail
-                else ("Available" if is_avail else "API Key Required")
-            )
-            detailed_models = [{
-                "id": dm,
-                "available": is_avail,
-                "unavailable": not is_avail,
-                "temporary_unavailable": bool(live_unavail),
-                "status": st,
-                "unavailable_reason": live_unavail["reason"] if live_unavail else None,
-            }] + detailed_models
+        dm = p.get("default_model") or ""
+        if dm and not _blocked_reason(dm) and not any(m["id"] == dm for m in detailed_models):
+            is_avail = (not p["requires_key"]) or bool(p.get("api_key"))
+            st = "Available" if is_avail else "API Key Required"
+            detailed_models = [{"id": dm, "available": is_avail, "status": st}] + detailed_models
         return {"provider": p["id"], "models": detailed_models}
     except Exception as e:
-        dm = _normalize_model_id(p.get("default_model"))
+        dm = p.get("default_model") or ""
         fb = []
-        if dm:
+        if dm and not _blocked_reason(dm):
             fb = [{
                 "id": dm,
                 "available": False,
-                "unavailable": True,
-                "temporary_unavailable": True,
-                "status": "Temporarily unavailable • Check Failed",
-                "unavailable_reason": "Check Failed",
+                "status": "Check Failed",
             }]
         return {"provider": p["id"], "models": fb, "warning": str(e)[:200]}
 
@@ -1089,6 +887,18 @@ async def chat(
 
     if not req.messages:
         raise HTTPException(status_code=400, detail="messages cannot be empty")
+
+    requested_blocked_reason = _blocked_reason(req.model)
+    if requested_blocked_reason:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "model_permanently_unavailable",
+                "model": req.model,
+                "permanent_unavailable": True,
+                "reason": requested_blocked_reason,
+            },
+        )
 
     last_user_msg = next((m for m in reversed(req.messages) if m.role == "user"), None)
     if last_user_msg is not None:
@@ -1116,35 +926,21 @@ async def chat(
         req_provider = "kilo"
     primary = by_id.get(req_provider) or effective_providers[0]
 
-    if has_images and primary["kind"] == "horde":
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": "vision_unsupported_by_provider",
-                "provider": primary["id"],
-                "message": "AI Horde does not support chat image analysis.",
-                "ocr_recommended": True,
-                "fallback_note": "Use on-device OCR",
-            },
-        )
-
     sys_text = _build_system_prompt(req.system_prompt)
     openai_msgs = _build_openai_messages(sys_text, req.messages)
     plain_msgs = _build_plain_messages(sys_text, req.messages)
 
     failures: List[Dict[str, str]] = []
 
-    primary_model = _normalize_model_id(req.model)
-    if has_images and primary["id"] == "kilo":
-        kilo_vision_models = fetch_kilo_vision_models(primary)
-        if primary_model and primary_model in kilo_vision_models:
-            pass
-        elif kilo_vision_models:
-            primary_model = kilo_vision_models[0]
-        elif not primary_model:
-            primary_model = _normalize_model_id(primary.get("vision_auto_model") or KILO_VISION_AUTO_MODEL)
-    elif not primary_model:
-        primary_model = _normalize_model_id(primary.get("default_model"))
+    # Step 1: Direct vision on primary provider/model
+    primary_model = (req.model or "").strip()
+    if not primary_model:
+        if has_images and primary["id"] == "kilo":
+            primary_model = primary.get("vision_auto_model") or KILO_VISION_AUTO_MODEL
+        else:
+            primary_model = primary.get("default_model") or ""
+    if _blocked_reason(primary_model):
+        primary_model = primary.get("default_model") or ""
 
     if primary["requires_key"] and not primary["api_key"]:
         failures.append({"provider": primary["name"], "error": "API key not configured"})
@@ -1186,9 +982,10 @@ async def chat(
             print(f"[CHAT FAIL] provider={primary['id']} model={primary_model} err={err_msg}")
             failures.append({"provider": primary["name"], "error": err_msg})
 
+    # Step 2: If images were sent and primary failed, try Google AI Studio fallback if key is configured
     google_p = by_id.get("google")
     if has_images and req.auto_fallback and primary["id"] != "google" and google_p and google_p.get("api_key"):
-        google_model = _normalize_model_id(google_p.get("default_model") or GOOGLE_DEFAULT_MODEL)
+        google_model = google_p.get("default_model") or GOOGLE_DEFAULT_MODEL
         try:
             reply, used_model, images = call_openai_provider(
                 google_p,
@@ -1196,6 +993,7 @@ async def chat(
                 openai_msgs,
                 allow_model_discovery=False,
             )
+            fallback_note = "Switched to Google AI Studio"
             _record_chat_turn(
                 device_id=device_id,
                 role="assistant",
@@ -1210,7 +1008,7 @@ async def chat(
                 "provider_id": google_p["id"],
                 "model": used_model,
                 "fallback_used": True,
-                "fallback_note": "Switched to Google AI Studio",
+                "fallback_note": fallback_note,
                 "failures": failures,
             }
             if images:
@@ -1223,6 +1021,7 @@ async def chat(
             print(f"[CHAT FALLBACK FAIL] provider=google model={google_model} err={err_msg}")
             failures.append({"provider": google_p["name"], "error": err_msg})
 
+    # Step 3: Text-only fallback for non-image requests when auto_fallback is enabled
     if not has_images and req.auto_fallback:
         others = [
             p
@@ -1231,7 +1030,9 @@ async def chat(
         ]
         others.sort(key=lambda p: p["slow"])
         for p in others:
-            chosen_model = _normalize_model_id(p.get("default_model"))
+            chosen_model = p.get("default_model") or ""
+            if _blocked_reason(chosen_model):
+                chosen_model = ""
             try:
                 if p["kind"] == "horde":
                     reply, used_model, images = call_horde_provider(p, chosen_model, plain_msgs)
