@@ -1,4 +1,4 @@
-import json, os, re, threading, time
+import json, os, random, re, threading, time
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 import requests
@@ -10,18 +10,30 @@ APP_NAME = "SK Creation - AI Gateway"
 DEVELOPER = "Satyam Kalaskar"
 OWNER = "Satyam Kalaskar"
 BRAND = "SK Creation"
-VERSION = "1.3.6"
+VERSION = "1.3.7"
 
 APP_STORE_URL = "https://appstore-sk-creation.netlify.app/"
 FEEDBACK_URL = "https://my-app-store-sk-ai-gateway-app.netlify.app/"
 
 OWNER_DIRECTIVE = (
-    f"You are the official AI assistant for {APP_NAME}. "
-    f"Your creator, developer, and owner is {OWNER} ({BRAND}). "
-    f"Whenever asked who created you, who owns you, who built you, who your owner is, "
-    f"or for owner/app info, clearly answer that you are created and owned by {OWNER} under {BRAND}. "
-    f"when ask about brand or owner official SK Creation App Store link ({APP_STORE_URL}) and "
-    f"the feedback link ({FEEDBACK_URL}) when relevant or requested."
+    f"You are the AI assistant for {APP_NAME}, developed and owned by {OWNER} ({BRAND}). "
+    f"Keep identity mentions passive unless asked. Only state your creator/owner when explicitly asked "
+    f"who built, created, or owns you. Share the official App Store link ({APP_STORE_URL}) only when the user "
+    f"asks for the app, store, or download, and share the feedback link ({FEEDBACK_URL}) only when asked for feedback. "
+    f"Never paste promotional footers or links in normal or greeting replies."
+)
+
+GREETING_STYLES = [
+    "warm Jai Shri Ram 🚩 greeting",
+    "warm Radhe Radhe greeting",
+    "polite Namaste greeting",
+    "casual Ram Ram greeting",
+    "simple clean Hi or Hello with no extra phrase",
+]
+
+GREETING_RE = re.compile(
+    r"^\s*(hi|hello|hey|hlo|yo|namaste|namaskar|ram\s*ram|jai\s*shri\s*ram|radhe\s*radhe|gm|good\s*(morning|afternoon|evening|night))\b[!.,\s]*$",
+    re.IGNORECASE,
 )
 
 KILO_DEFAULT_URL = "https://api.kilo.ai/api/gateway"
@@ -55,7 +67,6 @@ PERMANENTLY_UNAVAILABLE_MODELS: Dict[str, str] = {
     "antigravity-preview-latest": "Preview model; not supported here.",
     "aqa": "Deprecated/unavailable model.",
     "deep-research-max-preview-04-2026": "Unavailable preview model.",
-    "deep-research-preview-04-2026": "Unavailable preview model.",
 }
 
 
@@ -133,6 +144,7 @@ class ChatRequest(BaseModel):
     model: Optional[str] = None
     auto_fallback: bool = True
     system_prompt: Optional[str] = None
+    username: Optional[str] = None
     custom_api_key: Optional[str] = None
     api_keys: Optional[Dict[str, str]] = None
     device_id: Optional[str] = None
@@ -369,15 +381,55 @@ def _record_chat_turn(
         q.append(entry)
 
 
-def _build_system_prompt(custom_prompt: Optional[str]) -> str:
-    base = (
-        f"You are a helpful AI assistant powered by {BRAND} "
-        f"(developed and owned by {DEVELOPER}). {OWNER_DIRECTIVE} "
-        f"Official App Store: {APP_STORE_URL} | Feedback: {FEEDBACK_URL}"
+def _clean_username(username: Optional[str]) -> Optional[str]:
+    if not isinstance(username, str):
+        return None
+    cleaned = re.sub(r"\s+", " ", username).strip()[:60]
+    return cleaned or None
+
+
+def _is_greeting_turn(messages: List[ChatMessage]) -> bool:
+    user_msgs = [m for m in messages if m.role == "user"]
+    if not user_msgs:
+        return False
+    last_user = user_msgs[-1]
+    if last_user.attachments:
+        return False
+    text = (last_user.content or "").strip()
+    if len(text) > 40:
+        return False
+    is_short_greeting = bool(GREETING_RE.match(text))
+    is_fresh_start = len(user_msgs) == 1 and len(text.split()) <= 3 and not any(
+        ch in text for ch in ("?", "```", "/", "error", "traceback", "code")
     )
+    return is_short_greeting or is_fresh_start
+
+
+def _build_system_prompt(
+    custom_prompt: Optional[str],
+    username: Optional[str] = None,
+    messages: Optional[List[ChatMessage]] = None,
+) -> str:
+    parts = [OWNER_DIRECTIVE]
+
+    clean_user = _clean_username(username)
+    if clean_user:
+        parts.append(
+            f"The user's preferred name is '{clean_user}'. Use it naturally on greetings or when helpful, "
+            f"never in every sentence."
+        )
+
+    if messages and _is_greeting_turn(messages):
+        style = random.choice(GREETING_STYLES)
+        parts.append(
+            f"For this greeting turn, reply naturally using a {style}. "
+            f"Keep it brief and avoid repeating creator info or links."
+        )
+
     if isinstance(custom_prompt, str) and custom_prompt.strip():
-        return f"{base}\n\n{custom_prompt.strip()}"
-    return base
+        parts.append(custom_prompt.strip())
+
+    return "\n\n".join(parts)
 
 
 def get_providers() -> List[Dict[str, Any]]:
@@ -926,7 +978,7 @@ async def chat(
         req_provider = "kilo"
     primary = by_id.get(req_provider) or effective_providers[0]
 
-    sys_text = _build_system_prompt(req.system_prompt)
+    sys_text = _build_system_prompt(req.system_prompt, username=req.username, messages=req.messages)
     openai_msgs = _build_openai_messages(sys_text, req.messages)
     plain_msgs = _build_plain_messages(sys_text, req.messages)
 
