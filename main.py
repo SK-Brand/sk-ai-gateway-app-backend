@@ -28,7 +28,7 @@ GREETING_STYLES = [
     "warm Radhe Radhe greeting",
     "polite Namaste greeting",
     "casual Ram Ram greeting",
-    "simple clean Hi or Hello with no extra phrase",
+    "simple Hi or Hello ",
 ]
 
 GREETING_RE = re.compile(
