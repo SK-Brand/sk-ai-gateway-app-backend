@@ -1,7 +1,7 @@
 {
   "brand": "SK Creation",
-  "server2": "",
-  "server2_enabled": false,
-  "server3": "https://sk-ai-gateway-server-2.kalaskarsatyam2-efa.workers.dev",
-  "server3_enabled": true
+  "server2": "https://sk-ai-gateway-server-2.kalaskarsatyam2-efa.workers.dev",
+  "server2_enabled": true,
+  "server3": "",
+  "server3_enabled": false
 }
