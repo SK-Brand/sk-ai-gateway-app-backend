@@ -10,7 +10,7 @@ APP_NAME = "SK Creation - AI Gateway"
 DEVELOPER = "Satyam Kalaskar"
 OWNER = "Satyam Kalaskar"
 BRAND = "SK Creation"
-VERSION = "1.3.7"
+VERSION = "1.3.8"
 
 APP_STORE_URL = "https://appstore-sk-creation.netlify.app/"
 FEEDBACK_URL = "https://my-app-store-sk-ai-gateway-app.netlify.app/"
@@ -92,10 +92,14 @@ CHAT_TTL_SECONDS = max(60, int(os.getenv("CHAT_TTL_SECONDS", "7200")))
 CHAT_MAX_PER_DEVICE = max(5, int(os.getenv("CHAT_MAX_PER_DEVICE", "30")))
 CHAT_MAX_CHARS = max(200, int(os.getenv("CHAT_MAX_CHARS", "1500")))
 
+MODELS_CACHE_TTL_SECONDS = max(30, int(os.getenv("MODELS_CACHE_TTL_SECONDS", "120")))
+
 _STATE_LOCK = threading.RLock()
 _RATE_BUCKETS: Dict[str, List[float]] = {}
 _CHAT_LOCK = threading.Lock()
 _CHAT_BUFFER: Dict[str, deque] = {}
+_MODELS_CACHE_LOCK = threading.Lock()
+_MODELS_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 
 ALLOWED_ORIGINS = [
     "https://sk-ai-gateway-panel.netlify.app",
@@ -145,6 +149,7 @@ class ChatRequest(BaseModel):
     auto_fallback: bool = True
     system_prompt: Optional[str] = None
     username: Optional[str] = None
+    user_name: Optional[str] = None
     custom_api_key: Optional[str] = None
     api_keys: Optional[Dict[str, str]] = None
     device_id: Optional[str] = None
@@ -209,8 +214,8 @@ def _load_state_unlocked() -> Dict[str, Any]:
             if isinstance(raw.get("devices"), dict):
                 base["devices"] = raw["devices"]
             base["total_requests"] = int(raw.get("total_requests") or 0)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[STATE LOAD WARN] {exc}")
     return base
 
 
@@ -225,8 +230,8 @@ def _save_state_unlocked(state: Dict[str, Any]) -> None:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
         os.replace(tmp_path, STATE_FILE)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[STATE SAVE WARN] {exc}")
 
 
 _STATE = _load_state_unlocked()
@@ -659,7 +664,7 @@ def fetch_provider_models_detailed(p: Dict[str, Any]) -> List[Dict[str, Any]]:
                 out.append({"id": mid, "available": True, "status": st, "_free": is_free})
 
     out.sort(key=lambda x: (not x.get("_free", False), x["id"].lower()))
-    trimmed = out[:100]
+    trimmed = out[:300]
     for entry in trimmed:
         entry.pop("_free", None)
     return trimmed
@@ -750,6 +755,8 @@ def call_openai_provider(
     allow_model_discovery: bool = True,
 ) -> Tuple[str, str, List[str]]:
     chosen = (model or p["default_model"] or "").strip()
+    if not chosen and not allow_model_discovery:
+        chosen = (p.get("vision_auto_model") or KILO_VISION_AUTO_MODEL or "").strip()
     blocked = _blocked_reason(chosen)
     if blocked:
         raise RuntimeError(f"PERMANENT_UNAVAILABLE: {blocked}")
@@ -890,6 +897,7 @@ async def status(
 async def get_models(
     provider_id: str,
     request: Request,
+    refresh: bool = Query(default=False),
     x_custom_api_key: Optional[str] = Header(default=None, alias="X-Custom-Api-Key"),
     x_device_id: Optional[str] = Header(default=None, alias="X-Device-Id"),
     api_key: Optional[str] = Query(default=None),
@@ -905,6 +913,15 @@ async def get_models(
         raise HTTPException(status_code=404, detail="Unknown provider")
 
     p = _effective_provider(raw_p, custom_key=x_custom_api_key or api_key)
+    cache_key = f"{p['id']}:{bool(p.get('api_key'))}:{(p.get('api_key') or '')[-6:]}"
+    now = time.time()
+
+    if not refresh:
+        with _MODELS_CACHE_LOCK:
+            cached = _MODELS_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < MODELS_CACHE_TTL_SECONDS:
+                return {"provider": p["id"], "models": cached[1], "cached": True}
+
     try:
         detailed_models = fetch_provider_models_detailed(p)
         dm = p.get("default_model") or ""
@@ -912,7 +929,9 @@ async def get_models(
             is_avail = (not p["requires_key"]) or bool(p.get("api_key"))
             st = "Available" if is_avail else "API Key Required"
             detailed_models = [{"id": dm, "available": is_avail, "status": st}] + detailed_models
-        return {"provider": p["id"], "models": detailed_models}
+        with _MODELS_CACHE_LOCK:
+            _MODELS_CACHE[cache_key] = (now, detailed_models)
+        return {"provider": p["id"], "models": detailed_models, "cached": False}
     except Exception as e:
         dm = p.get("default_model") or ""
         fb = []
@@ -978,13 +997,13 @@ async def chat(
         req_provider = "kilo"
     primary = by_id.get(req_provider) or effective_providers[0]
 
-    sys_text = _build_system_prompt(req.system_prompt, username=req.username, messages=req.messages)
+    effective_username = req.username or req.user_name
+    sys_text = _build_system_prompt(req.system_prompt, username=effective_username, messages=req.messages)
     openai_msgs = _build_openai_messages(sys_text, req.messages)
     plain_msgs = _build_plain_messages(sys_text, req.messages)
 
     failures: List[Dict[str, str]] = []
 
-    # Step 1: Direct vision on primary provider/model
     primary_model = (req.model or "").strip()
     if not primary_model:
         if has_images and primary["id"] == "kilo":
@@ -1034,7 +1053,6 @@ async def chat(
             print(f"[CHAT FAIL] provider={primary['id']} model={primary_model} err={err_msg}")
             failures.append({"provider": primary["name"], "error": err_msg})
 
-    # Step 2: If images were sent and primary failed, try Google AI Studio fallback if key is configured
     google_p = by_id.get("google")
     if has_images and req.auto_fallback and primary["id"] != "google" and google_p and google_p.get("api_key"):
         google_model = google_p.get("default_model") or GOOGLE_DEFAULT_MODEL
@@ -1073,7 +1091,6 @@ async def chat(
             print(f"[CHAT FALLBACK FAIL] provider=google model={google_model} err={err_msg}")
             failures.append({"provider": google_p["name"], "error": err_msg})
 
-    # Step 3: Text-only fallback for non-image requests when auto_fallback is enabled
     if not has_images and req.auto_fallback:
         others = [
             p
